@@ -10,7 +10,7 @@ namespace capsule
 @derive(bind.Pack, std.Eq, std.Show) pub struct Item { path: str, kind: u8, mode: u32 = 0, modified: i64 = 0, len: u64 = 0, hash: str = "", to: str = "" }
 pub fn Item.is_file(i: Item) -> bool { i.kind == FILE }
 
-pub fn hash_of(bytes: [u8]) -> str { let h = std.hash.blake3(bytes); let out = ""; for i in 0u64..32u64 { let b = h[i]; out.push(HEX[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]); out.push(HEX[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1]) }; out }
+pub fn hash_of(bytes: [u8]) -> str { std.enc.hex_str(std.hash.blake3(bytes)) }
 const HEX: str = "0123456789abcdef"
 
 /// All in `folder` but git's own files and what lies at or below one of `leave`. Files that are in `known`, and have not been touched since `since`, are not
@@ -23,7 +23,7 @@ pub fn look(folder: str, known: Vec<Item>, since: i64, leave: Vec<str>) -> Vec<I
         if in_git(e.rel) || leave.any({ l => let x = trimmed(l); e.rel == x || e.rel.starts_with("$x/") }) { continue }
         if e.kind != FILE { out.push(Item { path: e.rel.clone(), kind: e.kind, mode: e.mode, to: e.to.clone() }); continue }
         let i = Item { path: e.rel.clone(), kind: FILE, mode: e.mode, modified: e.mark.modified, len: e.mark.len }
-        if had.lookup(e.rel) is .Some(k) { if e.mark.changed <= since && k.kind == FILE && k.modified == i.modified && k.len == i.len { i.hash = k.hash.clone(); out.push(i); continue } }
+        if had.get_view(e.rel) is .Some(k) { if e.mark.changed <= since && k.kind == FILE && k.modified == i.modified && k.len == i.len { i.hash = k.hash.clone(); out.push(i); continue } }
         let bytes = std.sys.Fs.read("$folder/${e.rel}") catch { _ => continue }
         i.hash = hash_of(bytes.view_of())
         i.len = bytes.len()
@@ -56,7 +56,7 @@ fn items_of(store: str, snap: str) -> Vec<Item> needs { std.sys.Fs } fails { Ref
         if in_git(e.rel) { continue }
         let i = Item { path: e.rel.clone(), kind: e.kind, mode: e.mode, modified: e.mark.modified, len: e.mark.len, to: e.to.clone() }
         if e.kind == FILE {
-            if was.lookup(e.rel) == .Some(e.clone()) { if had.lookup(e.rel) is .Some(h) { i.hash = h.hash.clone() } }
+            if is_same(was, e) { if had.get_view(e.rel) is .Some(h) { i.hash = h.hash.clone() } }
             if i.hash == "" { i.hash = hash_of((std.sys.Fs.read("$store/snaps/$snap/tree/${e.rel}") catch { x => fail Refused { why: "`${e.rel}` in the copy can not be read: $x" } }).view_of()) }
         }
         out.push(i)
