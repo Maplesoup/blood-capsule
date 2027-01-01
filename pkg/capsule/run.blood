@@ -1,0 +1,117 @@
+/// Running commands in a sandbox.
+namespace capsule
+
+/// Of what a command writes this much is kept, in bytes: the end of it.
+pub const MOST_TEXT: u64 = 200_000
+
+/// Runs `command` with `/bin/sh` in the folder of the sandbox, and waits for its end.
+pub fn run(b: Box, command: str) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } { run_in(b, command, false)? }
+/// The same, but what it writes goes to whoever started this program, as it comes.
+pub fn run_shown(b: Box, command: str) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } { run_in(b, command, true)? }
+
+fn run_in(b: Box, command: str, shown: bool) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+    let store = home()?
+    let l = locked(store, b.name)?
+    defer unlock(move l)
+    let n = find(b.name)?
+    started(store, n, command, [], shown)?
+}
+
+fn cell_of(store: str, b: Box, command: str) -> Cell needs { std.sys.Fs } fails { Refused } { cell_with(store, b, command, [])? }
+/// What is needed for `command` in `b`, whose lock the caller has. `under`: layers of another sandbox, whose home folder is seen as well.
+fn cell_with(store: str, b: Box, command: str, under: Vec<str>) -> Cell needs { std.sys.Fs } fails { Refused } {
+    let d = box_dir(store, b.name)
+    let user = user_home()
+    for x in [b.layers.clone(), [b.top.clone()]] { for y in x { if !is_dir(layer_dir(store, y)) { fail Refused { why: "what was changed in `${b.name}` is gone${if y.starts_with("m") { ", as it was in memory and the machine has been started anew" } else { "" }}: discard it" } } } }
+    let ats: Vec<str> = [user.clone(), b.folder.clone()]
+    ats.append_cloned(b.rules.cache.clone())
+    let places: Vec<Place> = []
+    try {
+        for x in ["$d/tmp", "$d/run", "$store/empty"] { std.sys.Fs.make_dir_all(x)? }
+        for i in 0..ats.len() {
+            let lower: Vec<str> = [if i == 0 { "$store/empty" } else if i == 1 { "$store/snaps/${b.snap}/tree" } else { ats[i].clone() }]
+            if i == 0 { for x in under { let p = "${part(store, x, i)}/up"; if std.sys.Fs.exists(p)? { lower.push(p) } } }
+            for x in b.layers { let p = "${part(store, x, i)}/up"; if std.sys.Fs.exists(p)? { lower.push(p) } }
+            let top = part(store, b.top, i)
+            std.sys.Fs.make_dir_all("$top/up")?; std.sys.Fs.make_dir_all("$top/work")?
+            places.push(Place { lower, up: "$top/up", work: "$top/work", at: ats[i].clone() })
+        }
+    } catch { e => fail Refused { why: "`$store` can not be written: $e" } }
+    let env: Vec<(str, str)> = [("HOME", user), ("PATH", setting("PATH") ?? "/usr/local/bin:/usr/bin:/bin"), ("LANG", setting("LANG") ?? "C.UTF-8"), ("TERM", setting("TERM") ?? "dumb"), ("TMPDIR", "/tmp"), ("SANDBOX", b.name.clone())]
+    env.append_cloned(b.rules.env.clone())
+    Cell { places, read: b.rules.read.clone(), write: b.rules.write.clone(), show: [], tmp: "$d/tmp", run: "$d/run", folder: b.folder.clone(), command: command.clone(), env, seconds: b.rules.seconds, memory: b.rules.memory, processes: b.rules.processes, out: "$d/out", pid: "$d/pid" }
+}
+fn started(store: str, b: Box, command: str, under: Vec<str>, shown: bool) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+    let d = box_dir(store, b.name)
+    let c = cell_with(store, b, command, under)?
+    if shown { c.out = "" }
+    let sites: Vec<Site> = []
+    for s in b.rules.sites { sites.push(site_of(s)?) }
+    let blocked: Vec<str> = []
+    if !sites.is_empty() {
+        c.show.push((bridge_program()?, "/run/bridge"))
+        c.command = bridged(command, sites)
+        for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] { c.env.push((k.clone(), "http://127.0.0.1:$BRIDGE")) }
+        for k in ["no_proxy", "NO_PROXY"] { c.env.push((k.clone(), "localhost,127.0.0.1,::1")) }
+        c.env.push(("NODE_USE_ENV_PROXY", "1"))
+    }
+    let (over, full): (std.sync.Mutex<bool>, std.sync.Mutex<bool>) = (std.sync.Mutex.new(false), std.sync.Mutex.new(false))
+    let room = b.rules.space * 1_048_576
+    let top = layer_dir(store, b.top)
+    let r = scope {
+        let w = fork { if room > 0 { watch(top, room, c.pid, over, full) } }
+        let r = if sites.is_empty() { try Jail.run(c) } else { try with_door("$d/run/door", sites, mut blocked, c) }
+        over.with { mut o => o = true }
+        std.tasks.Task.join_ok(move w)
+        r
+    }
+    let _ = std.sync.Mutex.into_inner(move over)
+    let full = std.sync.Mutex.into_inner(move full)
+    let ended = match move r { .Ok(e) => e, .Err(e) => { if !full { fail e }; Ended { code: .Some(137i32) } } }
+    let text = if shown { "" } else { end_of("$d/out") }
+    match ended.code { .Some(code) => Ran { code, text, blocked, full }, .None => Ran { code: 124, text, timed_out: true, blocked } }
+}
+/// Ends the command when more than `room` bytes have been written.
+fn watch(top: str, room: u64, pid: str, over: std.sync.Mutex<bool>, full: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rest: i64 = 200
+    while !(over.with { mut o => o }) {
+        std.sys.Clock.sleep(std.time.millis(20))
+        rest -= 20
+        if rest > 0 { continue }
+        let began = std.sys.Clock.wall().ns
+        if written_in(top) > room {
+            full.with { mut f => f = true }
+            let p = std.num.parse_u64((std.sys.Fs.read_text(pid) ?? "").trim().clone()) ?? 0
+            if p > 1 { let _ = try std.sys.Process.kill(p, 9i32) }
+            return
+        }
+        // Most of the time is for the command, however many files there are.
+        rest = std.num.max(200i64, ((std.sys.Clock.wall().ns - began) / 1_000_000) * 10)
+    }
+}
+fn written_in(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let todo: Vec<str> = [dir.clone()]
+    while (try todo.pop()) is .Ok(d) { for e in std.sys.Fs.list(d) ?? [] { if e.kind == .Dir { todo.push("$d/${e.name}") } else if e.kind == .File { if (try std.sys.Fs.stat("$d/${e.name}")) is .Ok(s) { n += s.len } } } }
+    n
+}
+fn end_of(path: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = std.sys.Fs.size(fd) ?? 0
+    let from = if n > MOST_TEXT { n - MOST_TEXT } else { 0u64 }
+    let into = std.bytes.Bytes.new()
+    while into.len() < n - from { let got = std.sys.Fs.read_at(fd, from + into.len(), n - from - into.len(), mut into) ?? 0; if got == 0 { break } }
+    let t = std.text.from_utf8_lossy(into.view_of())
+    if from > 0 { "(the first $from bytes are left out)\n$t" } else { t }
+}
+/// What to tell whoever ran it about what the sandbox did not let it do, or "".
+pub fn hints(b: Box, r: Ran) -> str {
+    let out = ""
+    if r.timed_out { out.push("capsule: stopped after ${b.rules.seconds} seconds. More: `capsule allow ${b.name} --seconds N`\n") }
+    if r.full { out.push("capsule: stopped, as more than ${b.rules.space} MB have been written. More: `capsule allow ${b.name} --space MB`\n") }
+    for h in r.blocked { out.push("capsule: blocked: $h is not among the sites it may reach. To allow it: `capsule allow ${b.name} --site $h`\n") }
+    if r.code != 0 && (r.text.contains("cross-device") || r.text.contains("EXDEV") || r.text.contains("errno 18")) { out.push("capsule: a program could not rename a folder that was there before it began, which can not be done in a sandbox. `mv` can move it, as it copies\n") }
+    if r.code == 127 { out.push("capsule: a command was not found. Only what is in /usr and /opt is there. If it is somewhere else: `capsule allow ${b.name} --read FOLDER`\n") }
+    out
+}

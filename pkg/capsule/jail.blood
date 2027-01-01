@@ -1,0 +1,127 @@
+/// Running a command so that it sees what it should, and nothing else. `Jail` is where another way can be plugged in, such as a virtual machine:
+/// `Bubblewrap` is the one there is.
+namespace capsule
+
+/// A folder as the command sees it at `at`: all `lower` on top of each other, the lowest first, and on top of that `up`, where changes go.
+pub struct Place { lower: Vec<str>, up: str, work: str, at: str }
+/// `read` and `write`: seen at the same place as outside. `show`: others, and where they are seen. `run`: a folder for what goes in and out, at `/run/sandbox`.
+/// `pid`: a file that gets the number of the process whose end is that of all. `out`: the file that gets what the command writes; "" is for whoever started this program.
+pub struct Cell { places: Vec<Place>, read: Vec<str>, write: Vec<str>, show: Vec<(str, str)>, tmp: str, run: str, folder: str, command: str, env: Vec<(str, str)>, seconds: u64, memory: u64, processes: u64, out: str, pid: str }
+/// `code` is `.None` if its time was up.
+pub struct Ended { code: Option<i32> }
+
+pub service Jail {
+    fn run(c: Cell) -> Ended fails { Refused }
+}
+
+/// Of the settings of the machine only what programs need to work: no password, no key.
+const SETTINGS: str = "passwd group nsswitch.conf hosts localtime ssl pki ca-certificates ca-certificates.conf alternatives ld.so.cache ld.so.conf ld.so.conf.d mime.types protocols services fonts terminfo bash.bashrc profile gai.conf host.conf os-release debian_version java java-17-openjdk java-21-openjdk"
+
+pub layer Bubblewrap: Jail needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    fn run(c: Cell) -> Ended fails { Refused } {
+        let a: Vec<str> = ["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--hostname", "sandbox", "--clearenv", "--ro-bind", "/usr", "/usr"]
+        for d in "/bin /sbin /lib /lib32 /lib64 /libx32".split(" ") { if (try std.sys.Fs.read_link(d)) is .Ok(to) { a.append_cloned(["--symlink", to.clone(), d.clone()]) } else if std.sys.Fs.exists(d) ?? false { a.append_cloned(["--ro-bind", d.clone(), d.clone()]) } }
+        for s in SETTINGS.split(" ") { a.append_cloned(["--ro-bind-try", "/etc/$s", "/etc/$s"]) }
+        a.append_cloned(["--ro-bind-try", "/opt", "/opt", "--proc", "/proc", "--dev", "/dev", "--bind", c.tmp.clone(), "/tmp", "--dir", "/var/tmp", "--bind", c.run.clone(), "/run/sandbox"])
+        // Those further out come first, or they would hide what is inside of them.
+        let order: Vec<(str, Vec<str>)> = []
+        for p in c.places {
+            let v: Vec<str> = []
+            for l in p.lower { v.append_cloned(["--overlay-src", l.clone()]) }
+            v.append_cloned(["--overlay", p.up.clone(), p.work.clone(), p.at.clone()])
+            order.push((p.at.clone(), v))
+        }
+        for r in c.read { let v: Vec<str> = ["--ro-bind", r.clone(), r.clone()]; order.push((r.clone(), v)) }
+        for w in c.write { let v: Vec<str> = ["--bind", w.clone(), w.clone()]; order.push((w.clone(), v)) }
+        order.sort_by { x, y => std.Ord.cmp(x.0.len(), y.0.len()) }
+        for (_, v) in order { a.append_cloned(v.clone()) }
+        for (from, to) in c.show { a.append_cloned(["--ro-bind", from.clone(), to.clone()]) }
+        for (k, v) in c.env { a.append_cloned(["--setenv", k.clone(), v.clone()]) }
+        // What would be lost when the command ends can not be written in the first place.
+        a.append_cloned(["--remount-ro", "/", "--chdir", c.folder.clone(), "--", "/bin/sh", "-c", ": > /run/sandbox/began; exec /bin/sh -c \"$$1\"", "sh", c.command.clone()])
+        let began = "${c.run}/began"
+        let _ = try std.sys.Fs.remove(began)
+        let (cmd, group) = limited(a, c.memory, c.processes)?
+        defer drop_group(group)
+        if c.pid != "" {
+            let a: Vec<str> = ["-c", "echo $$$$ > ${quoted(c.pid)} && exec \"$$@\"", "sh", cmd.program.clone()]
+            a.append_cloned(cmd.args.clone())
+            cmd.program = "/bin/sh"
+            cmd.args = a
+        }
+        cmd.stdout = if c.out == "" { .Inherit } else { .File { path: c.out.clone() } }
+        cmd.stderr = if c.out == "" { .Inherit } else { .MergeStdout }
+        cmd.timeout_ns = c.seconds * 1_000_000_000
+        let done: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { e => { if e.kind == .TimedOut { return Ended { code: .None } }; .None } }
+        let .Some(o) = done else { fail Refused { why: "`bwrap` is not there: install bubblewrap, 0.11 or later" } }
+        if !(std.sys.Fs.exists(began) ?? false) { fail Refused { why: explained(if c.out == "" { "" } else { std.sys.Fs.read_text(c.out) ?? "" }) } }
+        Ended { code: .Some(match o.status { .Code { code } => code.to_i32(), .Signal { number } => 128i32 + number.to_i32(), .Unknown => 255i32 }) }
+    }
+}
+/// Why a sandbox did not even begin.
+fn explained(said: str) -> str {
+    let what = said.trim()
+    let more = if said.contains("nknown option") { "This `bwrap` is too old: 0.11 or later is needed, and `bwrap --version` says which it is" }
+        else if said.contains("overlay") { "The folder where sandboxes are kept has to be on a disk of this machine, and not on a network share or in the layers of a container: set CAPSULE_HOME to one that is" }
+        else if said.contains("namespace") || said.contains("uid map") || said.contains("ermission denied") || said.contains("not permitted") { "This machine does not let programs make sandboxes. On Ubuntu it is AppArmor that has to allow it for `bwrap`, and in a container whoever runs that" }
+        else { "Run it with its output shown to see more" }
+    "the sandbox could not be made. $more${if what == "" { "" } else { " ($what)" }}"
+}
+
+/// `bwrap` with these arguments, held to limits by a group of the kernel's: made here if that is allowed, and otherwise by `systemd-run`. A limit that can
+/// not be kept is refused, and not forgotten.
+fn limited(a: Vec<str>, memory: u64, processes: u64) -> (std.sys.Command, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Refused } {
+    let c = std.sys.command("bwrap")
+    c.args = a.clone()
+    if memory == 0 && processes == 0 { return (c, []) }
+    let bytes = memory * 1_048_576
+    let name = "sandbox-${some_name()}"
+    let groups: Vec<str> = []
+    let (g, both) = ("/sys/fs/cgroup", (std.sys.Fs.read_text("/sys/fs/cgroup/cgroup.subtree_control") ?? ""))
+    let ok = if both.contains("memory") && both.contains("pids") {
+        groups.push("$g/$name")
+        put(groups[0], [("memory.max", bytes), ("memory.swap.max", 0), ("pids.max", processes)])
+    } else if std.sys.Fs.exists("$g/memory/memory.limit_in_bytes") ?? false {
+        groups.push("$g/memory/$name"); groups.push("$g/pids/$name")
+        put(groups[0], [("memory.limit_in_bytes", bytes)]) && put(groups[1], [("pids.max", processes)])
+    } else { false }
+    if ok {
+        let line = ""
+        for x in groups { line.push("echo $$$$ > $x/cgroup.procs && ") }
+        c.program = "/bin/sh"
+        c.args = ["-c", "${line}exec bwrap \"$$@\"", "sh"]
+        c.args.append_cloned(a.clone())
+        return (c, groups)
+    }
+    drop_group(groups)
+    let probe = std.sys.command("systemd-run")
+    probe.args = ["--user", "--scope", "-q", "true"]
+    if try { std.sys.Process.run_status(probe)?.status is .Code { code: 0 } } catch { _ => false } {
+        c.program = "systemd-run"
+        c.args = ["--user", "--scope", "-q"]
+        if memory != 0 { c.args.append_cloned(["-p", "MemoryMax=$bytes", "-p", "MemorySwapMax=0"]) }
+        if processes != 0 { c.args.append_cloned(["-p", "TasksMax=$processes"]) }
+        c.args.append_cloned(["--", "bwrap"])
+        c.args.append_cloned(a.clone())
+        return (c, [])
+    }
+    fail Refused { why: "memory and processes can not be limited on this machine: that takes control groups which this user may use, or `systemd-run --user`. Leave these limits out, or run where there is one" }
+}
+/// A limit of 0 is none. That there is none for swap is no trouble if there is no swap.
+fn put(group: str, limits: Vec<(str, u64)>) -> bool needs { std.sys.Fs } {
+    if !(try { std.sys.Fs.create_dir_mode(group, 0o755u32)?; true } catch { _ => false }) { return false }
+    for (file, n) in limits {
+        if n == 0 && file != "memory.swap.max" { continue }
+        if !told("$group/$file", "$n") && file != "memory.swap.max" { return false }
+    }
+    true
+}
+/// These are no files that could be written aside.
+fn told(file: str, what: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(file, .WriteOnly) catch { _ => return false }
+    let ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(what).view_of())?; true } catch { _ => false }
+    let _ = try std.sys.Fs.close(move fd)
+    ok
+}
+/// The last process may take a moment to be gone.
+fn drop_group(groups: Vec<str>) needs { std.sys.Fs, std.sys.Clock } { for g in groups { for _ in 0..200 { if try { std.sys.Fs.remove(g)?; true } catch { _ => false } { break }; std.sys.Clock.sleep(std.time.millis(5)) } } }

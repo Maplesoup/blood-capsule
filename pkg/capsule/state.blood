@@ -1,0 +1,190 @@
+/// What a sandbox looks like at a moment, said in a way that another machine can make the same of it: a list of all files with what their content
+/// hashes to, and of the content only what it does not have. How that gets there is not known here.
+///
+///     here:   let now = look(".", base(box)?, [])?                       // in the sandbox, or `state_of(box)`
+///     there:  for h in lacking("app", now)? { keep_blob(h, ..)? }
+///             let same = open_items("app", box.folder, now, "copy", rules)?
+namespace capsule
+
+/// `hash`: of the content of a file, in hex. `to`: where a link leads.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Item { path: str, kind: u8, mode: u32 = 0, modified: i64 = 0, len: u64 = 0, hash: str = "", to: str = "" }
+pub fn Item.is_file(i: Item) -> bool { i.kind == FILE }
+
+pub fn hash_of(bytes: [u8]) -> str { let h = std.hash.blake3(bytes); let out = ""; for i in 0u64..32u64 { let b = h[i]; out.push(HEX[(b >> 4).to_u64()..(b >> 4).to_u64() + 1]); out.push(HEX[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1]) }; out }
+const HEX: str = "0123456789abcdef"
+
+/// All in `folder` but git's own files and what lies at or below one of `leave`. Files that are in `known`, and have not been touched since `since`, are not
+/// read again. `since` is in nanoseconds, as `known_since` says.
+pub fn look(folder: str, known: Vec<Item>, since: i64, leave: Vec<str>) -> Vec<Item> needs { std.sys.Fs } fails { Refused } {
+    let had: Map<str, Item> = Map.new()
+    for k in known { had.insert(k.path.clone(), k.clone()) }
+    let out: Vec<Item> = []
+    for e in scan(folder)? {
+        if in_git(e.rel) || leave.any({ l => let x = trimmed(l); e.rel == x || e.rel.starts_with("$x/") }) { continue }
+        if e.kind != FILE { out.push(Item { path: e.rel.clone(), kind: e.kind, mode: e.mode, to: e.to.clone() }); continue }
+        let i = Item { path: e.rel.clone(), kind: FILE, mode: e.mode, modified: e.mark.modified, len: e.mark.len }
+        if had.lookup(e.rel) is .Some(k) { if e.mark.changed <= since && k.kind == FILE && k.modified == i.modified && k.len == i.len { i.hash = k.hash.clone(); out.push(i); continue } }
+        let bytes = std.sys.Fs.read("$folder/${e.rel}") catch { _ => continue }
+        i.hash = hash_of(bytes.view_of())
+        i.len = bytes.len()
+        out.push(i)
+    }
+    out
+}
+/// The items of the copy that `b` was opened on.
+pub fn base(b: Box) -> Vec<Item> needs { std.sys.Fs } fails { Refused } { items_of(home()?, b.snap)? }
+/// When all in that copy had been written.
+pub fn known_since(b: Box) -> i64 needs { std.sys.Fs } fails { Refused } { let s = std.sys.Fs.stat("${home()?}/snaps/${b.snap}/list") catch { _ => fail Refused { why: "the copy under `${b.name}` can not be read" } }; s.modified.ns }
+/// The content of a file in that copy.
+pub fn base_file(b: Box, path: str) -> str needs { std.sys.Fs } fails { Refused } { "${home()?}/snaps/${b.snap}/tree/$path" }
+
+/// They are worked out once for each copy. What is as it was in the copy before has the same content.
+fn items_of(store: str, snap: str) -> Vec<Item> needs { std.sys.Fs } fails { Refused } {
+    if read_items("$store/snaps/$snap/items") is .Some(all) { return all.clone() }
+    let now = entries(store, snap)?
+    let (key, n) = match try snap.rfind("/") { .Ok(i) => (snap[0..i].clone(), std.num.parse_u64(snap[i + 1..snap.len()].clone()) ?? 0), .Err(_) => (snap.clone(), 0u64) }
+    let (was, had): (Map<str, Entry>, Map<str, Item>) = (Map.new(), Map.new())
+    for back in 1..n {
+        if read_items("$store/snaps/$key/${n - back}/items") is .Some(all) {
+            for e in entries(store, "$key/${n - back}") ?? [] { was.insert(e.rel.clone(), e.clone()) }
+            for i in all { had.insert(i.path.clone(), i.clone()) }
+            break
+        }
+    }
+    let out: Vec<Item> = []
+    for e in now {
+        if in_git(e.rel) { continue }
+        let i = Item { path: e.rel.clone(), kind: e.kind, mode: e.mode, modified: e.mark.modified, len: e.mark.len, to: e.to.clone() }
+        if e.kind == FILE {
+            if was.lookup(e.rel) == .Some(e.clone()) { if had.lookup(e.rel) is .Some(h) { i.hash = h.hash.clone() } }
+            if i.hash == "" { i.hash = hash_of((std.sys.Fs.read("$store/snaps/$snap/tree/${e.rel}") catch { x => fail Refused { why: "`${e.rel}` in the copy can not be read: $x" } }).view_of()) }
+        }
+        out.push(i)
+    }
+    write_items("$store/snaps/$snap/items", out)
+    out
+}
+fn read_items(path: str) -> Option<Vec<Item>> needs { std.sys.Fs } { let b = std.sys.Fs.read(path) catch { _ => return .None }; items_in(b.view_of()) }
+pub fn items_in(b: [u8]) -> Option<Vec<Item>> { try { let r = bind.reader_with_limit(b, MOST_LIST)?; .Some(bind.Pack.unpack(b, mut r)?) } catch { _ => .None } }
+pub fn items_bytes(all: Vec<Item>) -> Vec<u8> { let b: Vec<u8> = []; bind.Pack.pack(all, mut b.items); b }
+fn write_items(path: str, all: Vec<Item>) needs { std.sys.Fs } { let _ = try std.sys.Fs.write(path, items_bytes(all)) }
+
+// ---- On the other machine ----
+
+/// Of `items` the contents that are not here yet, each once. `origin` is a name for the folder that they come from: what was sent of it before is still here.
+pub fn lacking(origin: str, items: Vec<Item>) -> Vec<Item> needs { std.sys.Fs } fails { Refused } {
+    let store = home()?
+    let seen: Map<str, bool> = Map.new()
+    let (key, last) = last_of(store, origin)
+    if last > 0 { for i in items_of(store, "$key/$last") ?? [] { if i.kind == FILE { seen.insert(i.hash.clone(), true) } } }
+    let out: Vec<Item> = []
+    for i in items { if i.kind == FILE && !seen.contains(i.hash) { seen.insert(i.hash.clone(), true); if good_hash(i.hash) && !(std.sys.Fs.exists("$store/blobs/${i.hash}") ?? false) { out.push(i.clone()) } } }
+    out
+}
+fn last_of(store: str, origin: str) -> (str, u64) needs { std.sys.Fs } { let key = key_of("from elsewhere: $origin"); (key, newest("$store/snaps/$key")) }
+fn good_hash(h: str) -> bool { if h.len() != 64 { return false }; for i in 0..64u64 { if !HEX.contains(h[i..i + 1]) { return false } }; true }
+/// A content that was lacking. It has to be what its hash says.
+pub fn keep_blob(hash: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let store = home()?
+    if !good_hash(hash) || hash_of(bytes.view_of()) != hash { fail Refused { why: "a file has changed on its way" } }
+    try { made(store)?; std.sys.Fs.make_dir_all("$store/blobs")?; std.sys.Fs.write_atomic("$store/blobs/$hash", bytes)? } catch { e => fail Refused { why: "`$store` can not be written: $e" } }
+}
+/// One that was kept.
+pub fn blob(hash: str) -> Option<Vec<u8>> needs { std.sys.Fs } { if !good_hash(hash) { return .None }; let store = home() catch { _ => return .None }; let b = std.sys.Fs.read("$store/blobs/$hash") catch { _ => return .None }; .Some(b) }
+/// A sandbox on just these items, as if it had been opened on `folder` where they come from. There does not have to be such a folder here.
+pub fn open_items(origin: str, folder: str, items: Vec<Item>, name: str, rules: Rules) -> Box needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    check_name(name)?
+    let store = home()?
+    try { made(store)? } catch { e => fail Refused { why: "`$store` can not be used to keep sandboxes: $e" } }
+    if !folder.starts_with("/") || !plain(folder[1..folder.len()]) || store.starts_with("$folder/") || folder == user_home() { fail Refused { why: "`$folder` is no place for the folder of a project here" } }
+    let r = checked(rules, std.sys.Fs.resolve(store) ?? store)?
+    let l = store_lock(store)?
+    defer unlock(move l)
+    if std.sys.Fs.exists(box_dir(store, name)) ?? false { fail Refused { why: "there is a sandbox `$name` already" } }
+    let b = Box { name: name.clone(), folder: folder.clone(), snap: landed(store, origin, items)?, rules: r, top: new_layer(store, r.in_memory)? }
+    save(store, b)?
+    b
+}
+fn landed(store: str, origin: str, items: Vec<Item>) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let (key, last) = last_of(store, origin)
+    let dir = "$store/snaps/$key"
+    let (old, by_hash): (Map<str, Item>, Map<str, str>) = (Map.new(), Map.new())
+    if last > 0 {
+        let was = items_of(store, "$key/$last") ?? []
+        if was == items { return "$key/$last" }
+        for i in was { if i.kind == FILE { by_hash.insert(i.hash.clone(), i.path.clone()) }; old.insert(i.path.clone(), i.clone()) }
+    }
+    let new = "$dir/.new-${some_name()}"
+    let list: Vec<Entry> = []
+    let used: Vec<str> = []
+    try {
+        std.sys.Fs.make_dir_all("$new/tree")?
+        let dirs: Map<str, bool> = Map.new()
+        dirs.insert("", true)
+        for i in items {
+            // Each lies in a folder of the list, so nothing is written by way of a link.
+            if !plain(i.path) || in_git(i.path) || !dirs.contains(match try i.path.rfind("/") { .Ok(n) => i.path[0..n].clone(), .Err(_) => "" }) { fail Refused { why: "the list of files makes no sense at `${i.path}`" } }
+            let to = "$new/tree/${i.path}"
+            let mode = i.mode & 0o777u32
+            match i.kind {
+                DIR => { std.sys.Fs.create_dir_mode(to, mode | 0o700u32)?; dirs.insert(i.path.clone(), true) }
+                LINK => std.sys.Fs.symlink(i.to, to)?
+                _ => {
+                    let same = if old.lookup(i.path) is .Some(o) { o == i } else { false }
+                    if !(same && try { std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/$last/tree/${i.path}"), std.path.OsPath.from_str(to))?; true } catch { _ => false }) {
+                        let from = match by_hash.lookup(i.hash) { .Some(p) => "$dir/$last/tree/$p", .None => { used.push(i.hash.clone()); "$store/blobs/${i.hash}" } }
+                        if !good_hash(i.hash) || !(std.sys.Fs.exists(from)?) { fail Refused { why: "the content of `${i.path}` is not here", cause: .Lacking } }
+                        let bytes = std.sys.Fs.read(from)?
+                        // It was not waited for that it is on the disk, so a machine that lost its power may have kept only half of it.
+                        if hash_of(bytes.view_of()) != i.hash { let _ = try std.sys.Fs.remove("$store/blobs/${i.hash}"); fail Refused { why: "the content of `${i.path}` is not here", cause: .Lacking } }
+                        // Made with its mode, as one that nobody may write could not be written afterwards.
+                        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, mode)?
+                        let wrote = try std.sys.Fs.write_all(fd, bytes.view_of())
+                        std.sys.Fs.close_quiet(move fd)
+                        wrote?
+                        std.sys.Fs.set_times_nofollow(to, .Omit, .At { value: std.time.Timestamp { ns: i.modified } })?
+                    }
+                }
+            }
+            list.push(Entry { rel: i.path.clone(), kind: i.kind, mode, mark: Mark { len: i.len, modified: i.modified }, to: i.to.clone() })
+        }
+        let bytes: Vec<u8> = []
+        bind.Pack.pack(list, mut bytes.items)
+        std.sys.Fs.write("$new/list", bytes)?
+        write_items("$new/items", items)
+        std.sys.Fs.rename(new, "$dir/${last + 1}")?
+    } catch {
+        std.sys.IoError { kind, path, .. } => { let _ = try std.sys.Fs.remove_tree(new); fail Refused { why: "what came from elsewhere can not be written: $path: $kind" } }
+        Refused { why, cause } => { let _ = try std.sys.Fs.remove_tree(new); fail Refused { why, cause } }
+    }
+    for h in used { let _ = try std.sys.Fs.remove("$store/blobs/$h") }
+    "$key/${last + 1}"
+}
+/// The state of a sandbox in which nothing runs, and where the contents are.
+pub fn state_of(b: Box, leave: Vec<str>) -> (Vec<Item>, Map<str, str>) needs { Jail, std.sys.Fs } fails { Refused } {
+    let store = home()?
+    let l = locked(store, b.name)?
+    defer unlock(move l)
+    let n = find(b.name)?
+    let had: Map<str, Item> = Map.new()
+    let where: Map<str, str> = Map.new()
+    for i in items_of(store, n.snap)? { if i.kind == FILE { where.insert(i.hash.clone(), "$store/snaps/${n.snap}/tree/${i.path}") }; had.insert(i.path.clone(), i.clone()) }
+    let new = touched_in(store, n)
+    let out: Vec<Item> = []
+    for e in inside(store, n)? {
+        if in_git(e.rel) || leave.any({ x => let y = trimmed(x); e.rel == y || e.rel.starts_with("$y/") }) { continue }
+        if e.kind != FILE { out.push(Item { path: e.rel.clone(), kind: e.kind, mode: e.mode, to: e.to.clone() }); continue }
+        match new.lookup(e.rel) {
+            .Some(file) => {
+                let bytes = std.sys.Fs.read(file) catch { x => fail Refused { why: "`$file` can not be read: $x" } }
+                let s = std.sys.Fs.stat(file) catch { x => fail Refused { why: "`$file` can not be read: $x" } }
+                let i = Item { path: e.rel.clone(), kind: FILE, mode: e.mode, modified: s.modified.ns, len: bytes.len(), hash: hash_of(bytes.view_of()) }
+                where.insert(i.hash.clone(), file.clone())
+                out.push(i)
+            }
+            .None => if had.lookup(e.rel) is .Some(i) { out.push(i.clone()) }
+        }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.path, b.path) }
+    (out, where)
+}

@@ -1,0 +1,263 @@
+/// A sandbox shows a folder to commands, and all that they change is kept beside it. The folder itself is not touched until the changes are
+/// applied, and nothing else of the machine can be written, or read unless it is allowed.
+///
+///     let box = capsule.open("/work/app", "try-1", capsule.Rules { sites: ["registry.npmjs.org"] })?
+///     let ran = capsule.run(box, "npm install && npm test")?
+///     for c in capsule.changes(box)? { .. }
+///     let done = capsule.apply(box, "npm test", [])?      // or: capsule.discard(box)?
+///
+/// How it works: the folder is copied once to a store, where nothing changes it (`snap.blood`; what is the same is shared by all copies). Each
+/// sandbox has layers of what it changed on top of that, put together by overlayfs when a command runs (`jail.blood`).
+///
+/// It guards against mistakes, and against programs that are too curious. All share the kernel of the machine: for code that somebody wrote to
+/// break out of a sandbox put a virtual machine around it.
+namespace capsule
+
+/// What went wrong, and what to do about it, for people and models to read.
+/// `cause` is for programs: whether the changes clash with others, or have not passed the check.
+@derive(std.Show, std.Eq) pub struct Refused { why: str, cause: Cause = .Other }
+@derive(std.Show, std.Eq, Copy) pub enum Cause { Other, Clash, Check, Lacking }
+pub fn Refused.format(r: Refused) -> str { r.why.clone() }
+
+/// What commands may do besides working in their folder. Nothing, unless it says so here.
+///
+/// `read`: files and folders that they may read. `cache`: folders that they may read, and write as they see it, while nothing of that gets out: for
+/// the caches of compilers and package managers. `write`: folders that they change for real, at once: only for what they are to pass on. `sites`: hosts they may reach, such as `registry.npmjs.org`, `*.example.com`, or
+/// `localhost:5432`; ports are 80 and 443 unless it says another. `env`: variables they get. It is written down with the sandbox. `memory`: megabytes, and
+/// `processes`, for all of a command together; `space`: megabytes that a sandbox may write. 0 is no limit. `in_memory`: what is changed is kept in memory and
+/// not on disk, which is faster for what writes a lot and gone when the machine starts anew.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Rules {
+    read: Vec<str> = [], cache: Vec<str> = [], write: Vec<str> = [], sites: Vec<str> = [], env: Vec<(str, str)> = []
+    seconds: u64 = 1_800, memory: u64 = 0, processes: u64 = 0, space: u64 = 0, in_memory: bool = false
+}
+
+/// `folder`: the one that it was opened on. `snap`: the copy under it. `layers`: what has been changed, the oldest first, none of which changes any more;
+/// `top` is where changes go now.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Box { name: str, folder: str, snap: str, rules: Rules, layers: Vec<str> = [], top: str }
+
+@derive(std.Eq, std.Show) pub struct Ran {
+    code: i32
+    /// All that it wrote, the end if that is too much.
+    text: str
+    timed_out: bool = false
+    /// Hosts that it wanted to reach and may not.
+    blocked: Vec<str> = []
+    /// It wrote more than it may.
+    full: bool = false
+}
+/// Whether it went well.
+pub fn Ran.ok(r: Ran) -> bool { r.code == 0 && !r.timed_out && !r.full }
+
+/// Most layers a sandbox may have: all their names have to fit in what the kernel takes at once.
+const MOST_LAYERS: u64 = 24
+
+/// A variable of the environment that this program was started with.
+pub fn setting(name: str) -> Option<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.read("/proc/self/environ") catch { _ => return .None }
+    for l in std.text.from_utf8_lossy(all.view_of()).split("\0") { if l.starts_with("$name=") { return .Some(l[name.len() + 1..l.len()].clone()) } }
+    .None
+}
+/// Where all is kept: a folder on a disk of this machine. `CAPSULE_HOME`, or else in the home of whoever runs this.
+pub fn home() -> str needs { std.sys.Fs } fails { Refused } {
+    if setting("CAPSULE_HOME") is .Some(h) { if h != "" { return h.clone() } }
+    let h = setting("HOME") ?? ""
+    if h == "" { fail Refused { why: "neither CAPSULE_HOME nor HOME is set: say with CAPSULE_HOME where sandboxes are to be kept" } }
+    "$h/.local/share/capsule"
+}
+
+fn check_name(n: str) fails { Refused } {
+    let good = n.len() > 0 && n.len() <= 60 && !n.starts_with(".")
+    for i in 0..n.len() { let b = n.byte(i); if !((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8) { good = false } }
+    if !good { fail Refused { why: "`$n` can not be the name of a sandbox: use letters, digits, `-`, `_` and `.`" } }
+}
+fn box_dir(home: str, name: str) -> str { "$home/boxes/$name" }
+
+/// Opens a sandbox called `name` on `folder` as it is now.
+pub fn open(folder: str, name: str, rules: Rules) -> Box needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    check_name(name)?
+    let store = home()?
+    let real = std.sys.Fs.resolve(folder) ?? { fail Refused { why: "there is no folder `$folder`" } }
+    if !is_dir(real) { fail Refused { why: "`$folder` is no folder" } }
+    // What is in there is nobody else's business.
+    try { made(store)? } catch { e => fail Refused { why: "`$store` can not be used to keep sandboxes: $e" } }
+    let kept = std.sys.Fs.resolve(store) ?? { fail Refused { why: "`$store` can not be read" } }
+    let user = user_home()
+    if real == "/" || real == user || kept == real || kept.starts_with("$real/") || real.starts_with("$kept/") { fail Refused { why: "a sandbox is for the folder of a project, and `$real` is too much. If it is right, set CAPSULE_HOME to a folder outside of it" } }
+    let r = checked(rules, kept)?
+    // Until it is written down that they are needed, `clean` would take the copy and the layer away.
+    let l = store_lock(store)?
+    defer unlock(move l)
+    if std.sys.Fs.exists(box_dir(store, name)) ?? false { fail Refused { why: "there is a sandbox `$name` already: discard it, or use another name" } }
+    let snap = snapshot_held(store, real)?
+    let b = Box { name: name.clone(), folder: real, snap, rules: r, top: new_layer(store, rules.in_memory)? }
+    save(store, b)?
+    b
+}
+fn made(store: str) needs { std.sys.Fs } fails { std.sys.IoError } { if !(std.sys.Fs.exists(store)?) { if (try store.rfind("/")) is .Ok(i) { std.sys.Fs.make_dir_all(store[0..i].clone())? }; let _ = try std.sys.Fs.create_dir_mode(store, 0o700u32) }; std.sys.Fs.make_dir_all("$store/boxes")?; std.sys.Fs.make_dir_all("$store/layers")? }
+fn user_home() -> str needs { std.sys.Fs } { std.sys.Fs.resolve(setting("HOME") ?? "/root") ?? "/root" }
+/// Rules with full paths, that are there.
+fn checked(rules: Rules, store: str) -> Rules needs { std.sys.Fs } fails { Refused } {
+    let r = rules.clone()
+    for (what, list) in [("read", rules.read.clone()), ("cache", rules.cache.clone()), ("write", rules.write.clone())] {
+        let out: Vec<str> = []
+        for p in list {
+            let full = std.sys.Fs.resolve(p) ?? { fail Refused { why: "`$p`, which it may use, is not there" } }
+            if full == "/" || store == full || store.starts_with("$full/") { fail Refused { why: "`$p` is too much to allow" } }
+            if what != "read" && !is_dir(full) { fail Refused { why: "`$p` is no folder" } }
+            out.push(full.clone())
+        }
+        if what == "read" { r.read = out } else if what == "cache" { r.cache = out } else { r.write = out }
+    }
+    for s in r.sites { let _ = site_of(s)? }
+    r
+}
+
+/// The sandbox called `name`.
+pub fn find(name: str) -> Box needs { std.sys.Fs } fails { Refused } {
+    check_name(name)?
+    let store = home()?
+    let bytes = std.sys.Fs.read("${box_dir(store, name)}/box") ?? { fail Refused { why: "there is no sandbox `$name`. These there are: ${listed([b.name.clone() for b in all()?])}" } }
+    try { let r = bind.reader(bytes.view_of())?; bind.Pack.unpack(bytes.view_of(), mut r)? } catch { _ => fail Refused { why: "what is known of sandbox `$name` can not be read: discard it" } }
+}
+pub fn all() -> Vec<Box> needs { std.sys.Fs } fails { Refused } {
+    let store = home()?
+    let out: Vec<Box> = []
+    for e in std.sys.Fs.list("$store/boxes") ?? [] {
+        let bytes = std.sys.Fs.read("$store/boxes/${e.name}/box") ?? { continue }
+        let b: Option<Box> = try { let r = bind.reader(bytes.view_of())?; .Some(bind.Pack.unpack(bytes.view_of(), mut r)?) } catch { _ => .None }
+        if b is .Some(x) { out.push(x.clone()) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    out
+}
+fn listed(v: Vec<str>) -> str { let out = ""; for x in v { if out != "" { out.push(", ") }; out.push(x) }; if out == "" { "none" } else { out } }
+
+/// Allows more than before: what `more` lists comes to what there is, and limits that it names take the place of others.
+pub fn allow(b: Box, more: Rules) -> Box needs { std.sys.Fs } fails { Refused } {
+    let store = home()?
+    let m = checked(more, std.sys.Fs.resolve(store) ?? store)?
+    let l = locked(store, b.name)?
+    defer unlock(move l)
+    let n = find(b.name)?
+    // A cache has a place in each layer, by its number, so they only ever become more.
+    for p in m.read { if !n.rules.read.contains(p) { n.rules.read.push(p.clone()) } }
+    for p in m.cache { if !n.rules.cache.contains(p) { n.rules.cache.push(p.clone()) } }
+    for p in m.write { if !n.rules.write.contains(p) { n.rules.write.push(p.clone()) } }
+    for p in m.sites { if !n.rules.sites.contains(p) { n.rules.sites.push(p.clone()) } }
+    for (k, v) in m.env { n.rules.env.retain { e => e.0 != k }; n.rules.env.push((k.clone(), v.clone())) }
+    let usual = Rules {}
+    if m.seconds != usual.seconds { n.rules.seconds = m.seconds }
+    if m.memory != 0 { n.rules.memory = m.memory }
+    if m.processes != 0 { n.rules.processes = m.processes }
+    if m.space != 0 { n.rules.space = m.space }
+    save(store, n)?
+    n
+}
+
+/// Another sandbox that begins with all that has been done in `b`. From then on neither sees what the other does.
+pub fn fork(b: Box, name: str) -> Box needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    check_name(name)?
+    let store = home()?
+    let l = locked(store, b.name)?
+    defer unlock(move l)
+    let s = store_lock(store)?
+    defer unlock(move s)
+    if std.sys.Fs.exists(box_dir(store, name)) ?? false { fail Refused { why: "there is a sandbox `$name` already: discard it, or use another name" } }
+    let from = find(b.name)?
+    if !unused(layer_dir(store, from.top)) {
+        if from.layers.len() >= MOST_LAYERS { fail Refused { why: "`${b.name}` has been forked $MOST_LAYERS times with changes in between, and can not be once more. Apply its changes, and open another" } }
+        from.layers.push(from.top.clone())
+        from.top = new_layer(store, from.rules.in_memory)?
+        save(store, from)?
+    }
+    let n = from.clone()
+    n.name = name.clone()
+    n.top = new_layer(store, n.rules.in_memory)?
+    save(store, n)?
+    n
+}
+fn unused(layer: str) -> bool needs { std.sys.Fs } { for m in std.sys.Fs.list(layer) ?? [] { for _ in std.sys.Fs.list("$layer/${m.name}/up") ?? [] { return false } }; true }
+
+/// Throws it away with all that was done in it.
+pub fn discard(b: Box) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let store = home()?
+    check_name(b.name)?
+    { let l = locked(store, b.name)?; let _ = try std.sys.Fs.remove("${box_dir(store, b.name)}/box"); unlock(move l) }
+    remove_all(box_dir(store, b.name))
+    clean()?
+}
+/// Takes away what no sandbox needs: layers, copies of folders but for the last of each, and what was left by a program that ended too early.
+pub fn clean() needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let store = home()?
+    let l = store_lock(store)?
+    defer unlock(move l)
+    let boxes = all()?
+    let (layers, snaps): (Vec<str>, Vec<str>) = ([], [])
+    for b in boxes { layers.push(b.top.clone()); layers.append_cloned(b.layers.clone()); snaps.push(b.snap.clone()) }
+    for e in std.sys.Fs.list("$store/boxes") ?? [] { if !(std.sys.Fs.exists("$store/boxes/${e.name}/box") ?? true) && !in_use("$store/boxes/${e.name}") { remove_all("$store/boxes/${e.name}") } }
+    for e in std.sys.Fs.list("$store/layers") ?? [] { if !layers.contains(e.name) { remove_all("$store/layers/${e.name}") } }
+    let m = memory(store)
+    if m != "" { for e in std.sys.Fs.list(m) ?? [] { if !layers.contains(e.name) { remove_all("$m/${e.name}") } } }
+    // What was fetched for something that never came about.
+    for e in std.sys.Fs.list("$store/blobs") ?? [] { if (try std.sys.Fs.stat("$store/blobs/${e.name}")) is .Ok(s) { if s.modified.ns + 3_600_000_000_000 < std.sys.Clock.wall().ns { let _ = try std.sys.Fs.remove("$store/blobs/${e.name}") } } }
+    for f in std.sys.Fs.list("$store/snaps") ?? [] {
+        let last = newest("$store/snaps/${f.name}")
+        for e in std.sys.Fs.list("$store/snaps/${f.name}") ?? [] { if e.name != "$last" && !snaps.contains("${f.name}/${e.name}") { remove_all("$store/snaps/${f.name}/${e.name}") } }
+    }
+}
+
+/// The part of a layer that belongs to one place: 0 is the home folder, 1 the project, and from 2 on there are the caches.
+fn part(store: str, layer: str, i: u64) -> str needs { std.sys.Fs } { "${layer_dir(store, layer)}/$i" }
+/// Those in memory begin with `m`.
+fn layer_dir(store: str, layer: str) -> str needs { std.sys.Fs } { if layer.starts_with("m") { "${memory(store)}/$layer" } else { "$store/layers/$layer" } }
+/// The folder in memory that is this store's, or "". Its name is known to nobody else, and it was not there before: others may write to `/dev/shm`, too.
+fn memory(store: str) -> str needs { std.sys.Fs } { let m = std.sys.Fs.read_text("$store/memory") ?? ""; if m != "" && is_dir(m) { m } else { "" } }
+fn new_layer(store: str, in_memory: bool) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let n = "${if in_memory { "m" } else { "" }}${some_name()}"
+    if in_memory && memory(store) == "" {
+        let m = "/dev/shm/sandbox-${some_name()}"
+        try { std.sys.Fs.create_dir_mode(m, 0o700u32)?; std.sys.Fs.write("$store/memory", std.bytes.of_str(m).view_of().to_vec())? } catch { e => fail Refused { why: "nothing can be kept in memory here: $e" } }
+    }
+    try { std.sys.Fs.make_dir_all(layer_dir(store, n))? } catch { e => fail Refused { why: "`$store` can not be written: $e" } }
+    n
+}
+fn some_name() -> str needs { std.sys.Random } { let n = ""; for b in std.sys.Random.bytes(10) ?? [] { n.push("${(b & 0x0Fu8).to_u64() % 10}${(b >> 4).to_u64() % 10}") }; n }
+
+/// Written aside and put in place, so that it is there whole or not at all.
+fn save(store: str, b: Box) needs { std.sys.Fs } fails { Refused } {
+    let d = box_dir(store, b.name)
+    let bytes: Vec<u8> = []
+    bind.Pack.pack(b, mut bytes.items)
+    try { std.sys.Fs.make_dir_all(d)?; std.sys.Fs.write("$d/box.new", bytes)?; std.sys.Fs.rename("$d/box.new", "$d/box")? } catch { e => fail Refused { why: "`$d` can not be written: $e" } }
+}
+
+/// Only one thing at a time is done with a sandbox: two commands in the same layer would spoil it. The lock ends with whoever has it.
+fn locked(store: str, name: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { Refused } {
+    let fd = std.sys.Fs.open("${box_dir(store, name)}/lock", .ReadWriteCreate) catch { _ => fail Refused { why: "there is no sandbox `$name`" } }
+    let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !free { let _ = try std.sys.Fs.close(move fd); fail Refused { why: "something is running in sandbox `$name`: wait for it, or `fork` before you start, and run in the other" } }
+    fd
+}
+fn in_use(dir: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("$dir/lock", .ReadWrite) catch { _ => return false }
+    let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if free { unlock(move fd) } else { let _ = try std.sys.Fs.close(move fd) }
+    !free
+}
+fn store_lock(store: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { Refused } {
+    let fd = std.sys.Fs.open("$store/lock", .ReadWriteCreate) catch { e => fail Refused { why: "`$store` can not be used: $e" } }
+    let _ = try std.sys.Fs.lock(fd, .Exclusive)
+    fd
+}
+/// Closing is not enough: a program that another thread is just starting may have the same file open for a moment, and with it the lock.
+fn unlock(move fd: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.lock(fd, .Unlock); let _ = try std.sys.Fs.close(move fd) }
+
+fn is_dir(p: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(p)?.kind == .Dir } catch { _ => false } }
+/// Folders in a layer may forbid their own removal.
+fn remove_all(p: str) needs { std.sys.Fs, std.sys.Process } {
+    if try { std.sys.Fs.remove_tree(p)?; true } catch { _ => false } { return }
+    let c = std.sys.command("chmod")
+    c.args = ["-R", "u+rwX", "--", p.clone()]
+    let _ = try std.sys.Process.run_status(c)
+    let _ = try std.sys.Fs.remove_tree(p)
+}

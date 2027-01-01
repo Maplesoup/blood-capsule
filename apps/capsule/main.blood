@@ -1,0 +1,135 @@
+namespace capsuleapp
+
+const USAGE: str = "capsule open FOLDER NAME [WHAT IT MAY]     show FOLDER to commands, without letting them change it
+capsule run NAME COMMAND                    run COMMAND in it, as `sh -c` does
+capsule changes NAME [--diff]               what is different by now
+capsule apply NAME [--check COMMAND] [--also PATH]
+                                            bring the changes to the folder, if COMMAND goes well on what it will be
+capsule discard NAME                        throw it away
+capsule fork NAME NEW                       another that begins with all that was done in NAME
+capsule allow NAME WHAT IT MAY              let it do more
+capsule list                                all there are
+capsule clean                               free what no sandbox needs
+
+What it may, each as often as you like:
+  --read PATH          read a file or folder besides its own
+  --cache FOLDER       read a folder and write to it, while nothing of that gets out: for caches of compilers and package managers
+  --write FOLDER       change a folder for real, at once and without a check: only for what it is to hand on
+  --site HOST[:PORT]   reach a host, such as registry.npmjs.org, *.example.com or localhost:5432
+  --env NAME=VALUE     a variable, which is written down with the sandbox
+  --seconds N          how long a command may take: 1800 unless you say so
+  --memory MB          how much memory a command may use, with all it starts
+  --processes N        how many processes it may have at once
+  --space MB           how much it may write in all
+  --in-memory          only for `open`: keep what is changed in memory and not on disk
+"
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let a: Vec<str> = [b.to_str() ?? "" for b in std.os.args_bytes()]
+    provide { capsule.Bubblewrap, std.tasks.PoolTasks } { try { did(a)? } catch { e => { std.sys.Stdio.eprintln("capsule: ${e.format()}"); 1 } } }
+}
+fn wrong(why: str) -> capsule.Refused { capsule.Refused { why: "$why\n\n$USAGE" } }
+
+/// Takes `--name value` out of `a`, and leaves the rest.
+fn options(mut a: Vec<str>, known: Vec<str>) -> Vec<(str, str)> fails { capsule.Refused } {
+    let (out, rest): (Vec<(str, str)>, Vec<str>) = ([], [])
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i].starts_with("--") {
+            if !known.contains(a[i]) { fail wrong("there is no `${a[i]}` here") }
+            if a[i] == "--diff" || a[i] == "--in-memory" { out.push((a[i].clone(), "")) }
+            else { if i + 1 >= a.len() { fail wrong("`${a[i]}` needs a value") }; out.push((a[i].clone(), a[i + 1].clone())); i += 1 }
+        } else { rest.push(a[i].clone()) }
+        i += 1
+    }
+    a = rest
+    out
+}
+fn rules(all: Vec<(str, str)>) -> capsule.Rules fails { capsule.Refused } {
+    let r = capsule.Rules {}
+    for (k, v) in all {
+        match k {
+            "--read" => r.read.push(v.clone())
+            "--cache" => r.cache.push(v.clone())
+            "--in-memory" => r.in_memory = true
+            "--write" => r.write.push(v.clone())
+            "--site" => r.sites.push(v.clone())
+            "--env" => { let i = v.find("=") ?? { fail wrong("`--env` is written as NAME=VALUE") }; r.env.push((v[0..i].clone(), v[i + 1..v.len()].clone())) }
+            _ => {
+                let n = std.num.parse_u64(v.clone()) ?? { fail wrong("`$k` needs a number") }
+                if k == "--seconds" { r.seconds = n } else if k == "--memory" { r.memory = n } else if k == "--space" { r.space = n } else { r.processes = n }
+            }
+        }
+    }
+    r
+}
+const MAY: str = "--read --cache --write --site --env --seconds --memory --processes --space --in-memory"
+
+fn did(all: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, capsule.Jail } fails { capsule.Refused } {
+    if all.is_empty() { out(USAGE); return 1 }
+    let a = all[1..all.len()].to_vec()
+    match all[0] {
+        "bridge" => { let ports: Vec<u64> = [std.num.parse_u64(p.clone()) ?? 0 for p in a]; capsule.bridge(ports); 1 }
+        "open" => {
+            let r = rules(options(mut a, MAY.split(" "))?)?
+            if a.len() != 2 { fail wrong("`open` needs a folder and a name") }
+            let b = capsule.open(a[0], a[1], r)?
+            out("`${b.name}` is open on ${b.folder}\n")
+            0
+        }
+        "run" => {
+            // What follows the name is one command, so quotes are needed only for what the shell would take for itself.
+            if a.len() < 2 { fail wrong("`run` needs a name and a command") }
+            let b = capsule.find(a[0])?
+            let line = ""
+            for i in 1..a.len() { if i > 1 { line.push(" ") }; line.push(a[i]) }
+            let r = capsule.run_shown(b, line)?
+            let h = capsule.hints(b, r)
+            if h != "" { std.sys.Stdio.eprintln(h.trim_end()) }
+            (r.code & 255i32).to_u8()
+        }
+        "changes" => {
+            let o = options(mut a, ["--diff"])?
+            if a.len() != 1 { fail wrong("`changes` needs a name") }
+            let b = capsule.find(a[0])?
+            let c = capsule.changes(b)?
+            if o.is_empty() { tell(c) } else { out(capsule.shown(b, c)?) }
+            0
+        }
+        "apply" => {
+            let o = options(mut a, ["--check", "--also"])?
+            if a.len() != 1 { fail wrong("`apply` needs a name") }
+            let (check, also): (str, Vec<str>) = ("", [])
+            for (k, v) in o { if k == "--check" { check = v.clone() } else { also.push(v.clone()) } }
+            let b = capsule.find(a[0])?
+            let r = capsule.apply(b, check, also)?
+            if r.done.is_empty() { out("there is nothing to apply\n") } else { out("applied to ${b.folder}:\n") }
+            r.done.append_cloned(r.left)
+            tell(r.done)
+            0
+        }
+        "discard" => { if a.len() != 1 { fail wrong("`discard` needs a name") }; capsule.discard(capsule.find(a[0])?)?; 0 }
+        "fork" => { if a.len() != 2 { fail wrong("`fork` needs a name, and one for the new") }; let b = capsule.fork(capsule.find(a[0])?, a[1])?; out("`${b.name}` goes on from `${a[0]}`\n"); 0 }
+        "allow" => { let r = rules(options(mut a, MAY.split(" "))?)?; if a.len() != 1 { fail wrong("`allow` needs a name") }; let _ = capsule.allow(capsule.find(a[0])?, r)?; 0 }
+        "list" => { for b in capsule.all()? { out("${b.name}  ${b.folder}\n") }; 0 }
+        "clean" => { capsule.clean()?; 0 }
+        _ => { fail wrong("there is no `${all[0]}`") }
+    }
+}
+
+/// All that comes, and in a word why the rest does not.
+fn tell(all: Vec<capsule.Change>) needs { std.sys.Stdio } {
+    let ignored: Vec<str> = []
+    let git: u64 = 0
+    for c in all {
+        match c.left {
+            .No => out("  ${capsule.mark_of(c)} ${c.path}\n")
+            .Outside => out("  left out: ${c.path} is a link that leads out of the folder\n")
+            .Git => git += 1
+            .Ignored => { let top = match try c.path.find("/") { .Ok(i) => "${c.path[0..i]}/", .Err(_) => c.path.clone() }; if !ignored.contains(top) { ignored.push(top) } }
+        }
+    }
+    if git > 0 { out("  left out: what was changed in .git\n") }
+    if !ignored.is_empty() { let s = ""; for i in ignored { if s != "" { s.push(", ") }; s.push(i) }; out("  left out, as .gitignore says so: $s (`apply --also PATH` brings it)\n") }
+}
+fn out(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(t) }

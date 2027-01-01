@@ -1,0 +1,144 @@
+/// What was changed in a sandbox. Looked at from inside, as the commands saw it, so it does not matter how the layers are made.
+namespace capsule
+
+@derive(bind.Pack, std.Eq, std.Show, Copy) pub enum Kind { Added, Changed, Removed }
+/// Why a change is not applied by itself. `Ignored`: `.gitignore` says that it is made, and not written; name it to have it applied. `Git`: git's own
+/// files, which never get out, as what is in there is run by git outside. `Outside`: a link that leads out of the folder.
+@derive(bind.Pack, std.Eq, std.Show, Copy) pub enum Left { No, Ignored, Git, Outside }
+/// `now`: the entry as it is in the sandbox, and `file` where its content is.
+@derive(bind.Pack, std.Eq, std.Show) pub struct Change { path: str, kind: Kind, left: Left, now: Option<Entry> = .None, file: str = "" }
+
+/// All that differs between the folder as it was and as it is in the sandbox, by path.
+pub fn changes(b: Box) -> Vec<Change> needs { Jail, std.sys.Fs } fails { Refused } {
+    let store = home()?
+    let l = locked(store, b.name)?
+    defer unlock(move l)
+    changes_of(store, find(b.name)?)?
+}
+
+fn changes_of(store: str, b: Box) -> Vec<Change> needs { Jail, std.sys.Fs } fails { Refused } {
+    // What was never touched is in no layer, and the same.
+    let touched = touched_in(store, b)
+    let was: Map<str, Entry> = Map.new()
+    let before = entries(store, b.snap)?
+    for e in before { was.insert(e.rel.clone(), e.clone()) }
+    let now = inside(store, b)?
+    let seen: Map<str, bool> = Map.new()
+    let full: Map<str, bool> = Map.new()
+    let out: Vec<Change> = []
+    for e in now {
+        seen.insert(e.rel.clone(), true)
+        let parent = match try e.rel.rfind("/") { .Ok(i) => e.rel[0..i].clone(), .Err(_) => "" }
+        let old = was.lookup(e.rel)
+        let file = touched.lookup(e.rel) ?? ""
+        let same = match old {
+            .None => false
+            .Some(o) => o.kind == e.kind && o.to == e.to && (e.kind != FILE || file == "" || (o.mode == e.mode && same_file("$store/snaps/${b.snap}/tree/${e.rel}", file)))
+        }
+        if same { continue }
+        full.insert(parent, true)
+        out.push(Change { path: e.rel.clone(), kind: if old is .None { .Added } else { .Changed }, left: .No, now: .Some(e.clone()), file })
+    }
+    for e in before { if !seen.contains(e.rel) { out.push(Change { path: e.rel.clone(), kind: .Removed, left: .No }) } }
+    // A folder that is new says no more than what is in it, unless it is empty.
+    out.retain { c => if c.now is .Some(e) { e.kind != DIR || c.kind != .Added || !full.contains(c.path) } else { true } }
+    out.sort_by { x, y => std.Ord.cmp(x.path, y.path) }
+    let ig = ignored_by(store, b.snap, now, touched)
+    for i in 0..out.len() {
+        let c = out[i]
+        out[i].left = if in_git(c.path) { .Git } else if leads_out(c) { .Outside } else if is_ignored(ig, c.path, match c.now { .Some(n) => .Some(n.clone()), .None => was.lookup(c.path) }) { .Ignored } else { .No }
+    }
+    out
+}
+/// The files that are in a layer, and where: the newest counts.
+fn touched_in(store: str, b: Box) -> Map<str, str> needs { std.sys.Fs } {
+    let tops: Vec<str> = [part(store, b.top, 1)]
+    for i in 0..b.layers.len() { tops.push(part(store, b.layers[b.layers.len() - 1 - i], 1)) }
+    let touched: Map<str, str> = Map.new()
+    for t in tops { for e in scan("$t/up") ?? [] { if e.kind == FILE && !touched.contains(e.rel) { touched.insert(e.rel.clone(), "$t/up/${e.rel}") } } }
+    touched
+}
+fn in_git(p: str) -> bool { for w in p.lower().split("/") { if w == ".git" { return true } }; false }
+fn leads_out(c: Change) -> bool {
+    let .Some(e) = c.now else { return false }
+    if e.kind != LINK { return false }
+    if e.to.starts_with("/") { return true }
+    let depth: i64 = c.path.split("/").len().to_i64() - 1
+    for w in e.to.split("/") { if w == ".." { depth -= 1 } else if w != "." && w != "" { depth += 1 }; if depth < 0 { return true } }
+    false
+}
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let (x, y) = (std.sys.Fs.stat(a) catch { _ => return false }, std.sys.Fs.stat(b) catch { _ => return false })
+    if x.len != y.len { return false }
+    let (p, q) = (std.sys.Fs.read(a) catch { _ => return false }, std.sys.Fs.read(b) catch { _ => return false })
+    p == q
+}
+
+/// All `.gitignore` files as they are in the sandbox.
+fn ignored_by(store: str, snap: str, now: Vec<Entry>, touched: Map<str, str>) -> walk.Ignore needs { std.sys.Fs } {
+    let ig = walk.Ignore.empty()
+    for e in now {
+        if e.kind != FILE || !(e.rel == ".gitignore" || e.rel.ends_with("/.gitignore")) || in_git(e.rel) { continue }
+        let file = touched.lookup(e.rel) ?? "$store/snaps/$snap/tree/${e.rel}"
+        let text = std.sys.Fs.read_text(file) catch { _ => continue }
+        ig.add(if e.rel == ".gitignore" { "" } else { e.rel[0..e.rel.len() - 11].clone() }, text)
+    }
+    ig
+}
+fn is_ignored(ig: walk.Ignore, path: str, e: Option<Entry>) -> bool {
+    let at: u64 = 0
+    let w = path.split("/")
+    for i in 0..w.len() {
+        at += w[i].len()
+        let whole = i + 1 == w.len()
+        let dir = !whole || (if e is .Some(x) { x.kind == DIR } else { false })
+        if ig.ignored(path[0..at], if dir { .Dir } else { .File }) { return true }
+        at += 1
+    }
+    false
+}
+
+/// The folder as commands see it.
+fn inside(store: str, b: Box) -> Vec<Entry> needs { Jail, std.sys.Fs } fails { Refused } {
+    // Not a `find` that a command has put in the home folder, and no list that it has made or that is a link.
+    let c = cell_of(store, b, "PATH=/usr/bin:/bin; rm -rf /run/sandbox/list; find . -mindepth 1 -printf '%y %m %P\\0%l\\0' > /run/sandbox/list")?
+    c.seconds = 600
+    let ended = Jail.run(c)?
+    if ended.code != .Some(0i32) { fail Refused { why: "the changes of `${b.name}` can not be read: ${end_of(c.out).trim()}" } }
+    if kind_at("${c.run}/list") != FILE { fail Refused { why: "the changes of `${b.name}` can not be read" } }
+    let text = std.sys.Fs.read_text("${c.run}/list") ?? { fail Refused { why: "in `${b.name}` there are files whose names are no text: rename or remove them" } }
+    let w = text.split("\0")
+    let out: Vec<Entry> = []
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        let l = w[i]
+        let a = l.find(" ") ?? { break }
+        let rest = l[a + 1..l.len()]
+        let z = rest.find(" ") ?? { break }
+        let mode: u32 = 0
+        for k in 0..z { mode = mode * 8 + (rest.byte(k) - 48u8).to_u32() }
+        let kind = match l[0..a] { "f" => FILE, "d" => DIR, "l" => LINK, _ => 0u8 }
+        if !plain(rest[z + 1..rest.len()]) { fail Refused { why: "the changes of `${b.name}` make no sense: discard it" } }
+        if kind != 0u8 { out.push(Entry { rel: rest[z + 1..rest.len()].clone(), kind, mode: if kind == LINK { 0u32 } else { mode & 0o777u32 }, mark: Mark {}, to: if kind == LINK { w[i + 1].clone() } else { "" } }) }
+        i += 2
+    }
+    out
+}
+
+fn plain(p: str) -> bool { for w in p.split("/") { if w == "" || w == "." || w == ".." { return false } }; true }
+
+/// The changes as text, like `diff -u` writes them.
+pub fn shown(b: Box, all: Vec<Change>) -> str needs { std.sys.Fs } fails { Refused } {
+    let store = home()?
+    let out = ""
+    for c in all {
+        if c.left != .No { continue }
+        let old = if c.kind == .Added { [] } else { std.sys.Fs.read("$store/snaps/${b.snap}/tree/${c.path}") ?? [] }
+        let new = if c.file == "" { [] } else { std.sys.Fs.read(c.file) ?? [] }
+        if old.contains(0u8) || new.contains(0u8) { out.push("${mark_of(c)} ${c.path} (not text)\n"); continue }
+        if old == new { out.push("${mark_of(c)} ${c.path}\n"); continue }
+        out.push(std.text.from_utf8_lossy(diff.format_unified(old.view_of(), new.view_of(), if c.kind == .Added { "/dev/null" } else { "a/${c.path}" }, if c.kind == .Removed { "/dev/null" } else { "b/${c.path}" }, 3).view_of()))
+    }
+    out
+}
+pub fn mark_of(c: Change) -> str { match c.kind { .Added => "+", .Changed => "~", .Removed => "-" } }

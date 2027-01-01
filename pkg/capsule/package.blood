@@ -1,0 +1,8 @@
+/// A folder in which anything may be done, and of which only what is wanted is kept. See `README.md`.
+Package {
+    name: "capsule"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Env]
+    deps: [Dep { name: "walk", caps: [.Env, .Fs], allow_ffi: true }, Dep { name: "diff", allow_ffi: true }]
+}

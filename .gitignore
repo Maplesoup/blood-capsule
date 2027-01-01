@@ -1,0 +1,8 @@
+# What setup.sh fetches, and what is built.
+/std/
+/pkg/diff/
+/pkg/git/
+/pkg/verify/
+/pkg/walk/
+/releases/
+/.graft/

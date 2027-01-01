@@ -1,0 +1,103 @@
+/// Copies of folders that nothing changes any more. The next copy of the same folder shares every file that is as it was with the one before.
+namespace capsule
+
+/// Bytes that a list of files may have: millions of files.
+const MOST_LIST: u64 = 1_073_741_824
+
+/// `rel` is the path in the folder. `mark`: size, times and number of the original, by which it is known to be as it was. `to`: where a link leads.
+@derive(bind.Pack, std.Eq, std.Show, Copy) pub struct Mark { len: u64 = 0, modified: i64 = 0, changed: i64 = 0, inode: u64 = 0 }
+@derive(bind.Pack, std.Eq, std.Show) pub struct Entry { rel: str, kind: u8, mode: u32, mark: Mark, to: str = "" }
+const FILE: u8 = 1u8
+const DIR: u8 = 2u8
+const LINK: u8 = 3u8
+
+/// All in `root`, sorted. Sockets, pipes and devices are nothing to work on, and are left out.
+fn scan(root: str) -> Vec<Entry> needs { std.sys.Fs } fails { Refused } {
+    let out: Vec<Entry> = []
+    let todo: Vec<str> = [""]
+    while (try todo.pop()) is .Ok(d) {
+        let dir = if d == "" { root.clone() } else { "$root/$d" }
+        // One that went away meanwhile is no more, and the next look at the folder will show that.
+        let names = std.sys.Fs.list(dir) catch { e => { if std.sys.Fs.exists(dir) ?? true { fail Refused { why: "`$dir` can not be read: $e" } }; continue } }
+        for e in names {
+            let rel = if d == "" { e.name.clone() } else { "$d/${e.name}" }
+            let s = std.sys.Fs.stat("$root/$rel") catch { _ => continue }
+            let mark = Mark { len: s.len, modified: s.modified.ns, changed: s.changed.ns, inode: s.inode }
+            let mode = s.mode.to_u32() & 0o777u32
+            match s.kind {
+                .File => out.push(Entry { rel, kind: FILE, mode, mark })
+                .Dir => { todo.push(rel.clone()); out.push(Entry { rel, kind: DIR, mode, mark: Mark {} }) }
+                .Symlink => { let to = std.sys.Fs.read_link("$root/$rel") catch { _ => continue }; out.push(Entry { rel, kind: LINK, mode: 0, mark: Mark {}, to }) }
+                .Other => ()
+            }
+        }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.rel, b.rel) }
+    out
+}
+
+fn newest(dir: str) -> u64 needs { std.sys.Fs } { let n: u64 = 0; for e in std.sys.Fs.list(dir) ?? [] { n = std.num.max(n, std.num.parse_u64(e.name.clone()) ?? 0) }; n }
+/// What is in a copy.
+fn entries(store: str, snap: str) -> Vec<Entry> needs { std.sys.Fs } fails { Refused } {
+    let bytes = std.sys.Fs.read("$store/snaps/$snap/list") ?? { fail Refused { why: "the copy `$snap` is not there any more" } }
+    try { let r = bind.reader_with_limit(bytes.view_of(), MOST_LIST)?; bind.Pack.unpack(bytes.view_of(), mut r)? } catch { _ => fail Refused { why: "the list of copy `$snap` can not be read" } }
+}
+fn key_of(folder: str) -> str { let h = std.hash.blake3(std.bytes.of_str(folder)); let k = ""; for i in 0u64..8u64 { k.push("${h[i].to_u64() + 100}") }; k }
+
+/// A copy of `folder` as it is now: the last one, if nothing has changed since.
+fn snapshot(store: str, folder: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } { let l = store_lock(store)?; defer unlock(move l); snapshot_held(store, folder)? }
+/// For whoever has the lock of the store.
+fn snapshot_held(store: str, folder: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let key = key_of(folder)
+    let dir = "$store/snaps/$key"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Refused { why: "`$dir` can not be written: $e" } }
+    let last = newest(dir)
+    let old: Map<str, Entry> = Map.new()
+    if last > 0 { for e in entries(store, "$key/$last") ?? [] { old.insert(e.rel.clone(), e.clone()) } }
+    let now = scan(folder)?
+    if last > 0 && now.len() == old.len() && !now.any({ e => old.lookup(e.rel) != .Some(e.clone()) }) { return "$key/$last" }
+    let new = "$dir/.new-${some_name()}"
+    try {
+        std.sys.Fs.make_dir_all("$new/tree")?
+        // What changed while it was being copied is copied again.
+        let have: Map<str, Entry> = Map.new()
+        for round in 0..6 {
+            if round == 5 { fail Refused { why: "`$folder` keeps changing while it is being copied: stop what writes there, and try again" } }
+            let wanted: Map<str, Entry> = Map.new()
+            for e in now { wanted.insert(e.rel.clone(), e.clone()) }
+            let gone: Vec<str> = []
+            for (k, e) in have.entries() { if wanted.lookup(k) != .Some(e.clone()) { gone.push(k.clone()) } }
+            gone.sort()
+            for i in 0..gone.len() { let g = gone[gone.len() - 1 - i]; let _ = try std.sys.Fs.remove_tree("$new/tree/$g"); have.retain { k, _ => k != g && !k.starts_with("$g/") } }
+            for e in now {
+                if have.contains(e.rel) { continue }
+                let to = "$new/tree/${e.rel}"
+                match e.kind {
+                    DIR => std.sys.Fs.create_dir_mode(to, e.mode | 0o700u32)?
+                    LINK => std.sys.Fs.symlink(e.to, to)?
+                    _ => {
+                        let same = if old.lookup(e.rel) is .Some(o) { o == e } else { false }
+                        let shared = if same { try { std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/$last/tree/${e.rel}"), std.path.OsPath.from_str(to))?; true } catch { _ => false } } else { false }
+                        if !shared {
+                            let copied = try { let _ = std.sys.Fs.copy_file_with("$folder/${e.rel}", to, std.sys.CopyOptions {})?; true } catch { x => { if std.sys.Fs.exists("$folder/${e.rel}") ?? true { fail Refused { why: "`$folder/${e.rel}` can not be read: $x" } }; false } }
+                            if !copied { continue }
+                            std.sys.Fs.set_times_nofollow(to, .Omit, .At { value: std.time.Timestamp { ns: e.mark.modified } })?
+                        }
+                    }
+                }
+                have.insert(e.rel.clone(), e.clone())
+            }
+            let after = scan(folder)?
+            if after == now && have.len() == now.len() { break }
+            now = after
+        }
+        let bytes: Vec<u8> = []
+        bind.Pack.pack(now, mut bytes.items)
+        std.sys.Fs.write("$new/list", bytes)?
+        std.sys.Fs.rename(new, "$dir/${last + 1}")?
+    } catch {
+        std.sys.IoError { kind, path, .. } => { let _ = try std.sys.Fs.remove_tree(new); fail Refused { why: "`$folder` can not be copied to `$store`: $path: $kind" } }
+        Refused { why, .. } => { let _ = try std.sys.Fs.remove_tree(new); fail Refused { why } }
+    }
+    "$key/${last + 1}"
+}

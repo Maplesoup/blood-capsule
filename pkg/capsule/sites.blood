@@ -1,0 +1,175 @@
+/// Reaching some hosts, and no other. A sandbox has a network of its own, with nobody else in it. A bridge in there takes what goes to the usual
+/// variables for a proxy (`https_proxy`) to a door, which is a file, and outside of that it is looked at where it wants to go.
+///
+/// It goes by names, and does not look into what is encrypted: whoever may reach a host may tell it anything.
+namespace capsule
+
+/// `port` 0: 80 and 443. `below`: all names that end in `.host`.
+struct Site { host: str, port: u64, below: bool }
+const BRIDGE: u64 = 3128
+/// How many connections there may be at once.
+const HANDS: u64 = 64
+
+fn site_of(s: str) -> Site fails { Refused } {
+    let (host, port) = match try s.rfind(":") { .Ok(i) => (s[0..i].clone(), std.num.parse_u64(s[i + 1..s.len()].clone()) ?? 0), .Err(_) => (s.clone(), 0u64) }
+    let below = host.starts_with("*.")
+    if below { host = host[2..host.len()].clone() }
+    if host == "" || s.contains("/") || host.contains("*") || (s.contains(":") && (port == 0 || port > 65_535)) { fail Refused { why: "`$s` is no site: give a host such as `registry.npmjs.org`, `*.npmjs.org` or `localhost:5432`" } }
+    Site { host: host.lower(), port, below }
+}
+fn may(sites: Vec<Site>, host: str, port: u64) -> bool {
+    let h = host.lower()
+    for s in sites { if (if s.port == 0 { port == 80 || port == 443 } else { s.port == port }) && (if s.below { h.ends_with(".${s.host}") } else { h == s.host }) { return true } }
+    false
+}
+/// Whether an address is that of a machine near this one: a name from outside must not lead there.
+fn near(a: u32) -> bool { let (x, y) = (a >> 24, (a >> 16) & 255u32); x == 0u32 || x == 10u32 || x == 127u32 || x >= 224u32 || (x == 100u32 && y >= 64u32 && y < 128u32) || (x == 169u32 && y == 254u32) || (x == 172u32 && y >= 16u32 && y < 32u32) || (x == 192u32 && y == 168u32) }
+fn ipv4(s: str) -> Option<u32> {
+    let w = s.split(".")
+    if w.len() != 4 { return .None }
+    let a = 0u32
+    for p in w { let n = std.num.parse_u64(p.clone()) ?? { return .None }; if n > 255 { return .None }; a = (a << 8) | n.to_u32() }
+    .Some(a)
+}
+
+/// The program in the sandbox that is the bridge: `capsule` itself.
+fn bridge_program() -> str needs { std.sys.Fs } fails { Refused } {
+    let me = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    if me.ends_with("/capsule") { return me }
+    for d in (setting("PATH") ?? "").split(":") { if d != "" && (std.sys.Fs.exists("$d/capsule") ?? false) { if (try std.sys.Fs.resolve("$d/capsule")) is .Ok(p) { return p.clone() } } }
+    fail Refused { why: "to let a sandbox reach sites takes the command `capsule`, and it is not in PATH" }
+}
+/// Ports of this machine that are allowed are at the same place inside, for programs that know of no proxy.
+fn bridged(command: str, sites: Vec<Site>) -> str {
+    let ports = "$BRIDGE"
+    for s in sites { if (s.host == "localhost" || s.host == "127.0.0.1") && s.port != 0 { ports.push(" ${s.port}") } }
+    "rm -f /run/sandbox/ready; /run/bridge bridge $ports & while [ ! -e /run/sandbox/ready ]; do kill -0 $$! 2>/dev/null || { echo 'the bridge to the network could not start' >&2; exit 1; }; sleep 0.01; done; exec /bin/sh -c ${quoted(command)}"
+}
+fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// In the sandbox: listens at these ports, and takes all to the door.
+pub fn bridge(ports: Vec<u64>) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.tasks.Tasks } {
+    let ls: Vec<std.os.Fd> = Vec.new()
+    for p in ports { if move (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, p.to_u16()), std.sys.ListenOptions {})) is .Ok(l) { ls.push(move l) } }
+    // Whoever waits for that sees that this has ended without it.
+    if ls.len() == ports.len() { let _ = try std.sys.Fs.write("/run/sandbox/ready", []) } else { for l in move ls { std.sys.Net.close_quiet(move l) }; return }
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for i in 0..ls.len() {
+            let port = ports[i]
+            for _ in 0..HANDS {
+                ts.push(fork { while true {
+                    let c = std.sys.Net.accept(ls[i]) catch { _ => continue }
+                    let o = std.sys.Unix.connect("/run/sandbox/door") catch { _ => { std.sys.Net.close_quiet(move c); continue } }
+                    let go = if port == BRIDGE { true } else { try { std.sys.Net.send(o, std.bytes.of_str("CONNECT localhost:$port HTTP/1.1\r\n\r\n").view_of())?; let h = std.bytes.Bytes.new(); let _ = head_of(o, mut h)?; h.view_of().len() > 12 && h.view_of()[9] == 50u8 } catch { _ => false } }
+                    if go { join(c, o, [], []) }
+                    std.sys.Net.close_quiet(move o); std.sys.Net.close_quiet(move c)
+                } })
+            }
+        }
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    for l in move ls { std.sys.Net.close_quiet(move l) }
+}
+
+/// Takes what comes from each to the other until both have ended. `to_a` and `to_b` go first.
+fn join(a: std.os.Fd, b: std.os.Fd, to_a: [u8], to_b: [u8]) needs { std.sys.Net, std.tasks.Tasks } {
+    let _ = try { if to_a.len() > 0 { std.sys.Net.send(a, to_a)? }; if to_b.len() > 0 { std.sys.Net.send(b, to_b)? } }
+    scope {
+        let t = fork { pour(a, b) }
+        pour(b, a)
+        std.tasks.Task.join_ok(move t)
+    }
+}
+fn pour(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Net.recv_upto(from, mut buf, 65_536) ?? 0
+        if n == 0 { break }
+        if !(try { std.sys.Net.send(to, buf.view_of())?; true } catch { _ => false }) { break }
+    }
+    let _ = try std.sys.Net.shutdown_write(to)
+}
+/// Reads until the empty line, and answers how long that head is.
+fn head_of(c: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: u64 = 0
+    while into.len() < 65_536 {
+        if std.sys.Net.recv_upto(c, mut into, 8_192)? == 0 { return 0 }
+        while seen + 4 <= into.len() { let v = into.view_of(); if v[seen] == 13u8 && v[seen + 1] == 10u8 && v[seen + 2] == 13u8 && v[seen + 3] == 10u8 { return seen + 4 }; seen += 1 }
+    }
+    0
+}
+
+/// Runs `cell` while the door at `path` is open.
+fn with_door(path: str, sites: Vec<Site>, mut blocked: Vec<str>, cell: Cell) -> Ended needs { Jail, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+    let _ = try std.sys.Fs.remove(path)
+    let l = std.sys.Unix.listen_with_mode(path, 128i32, 0o600u32) catch { e => fail Refused { why: "`$path` can not be opened: $e. The path may be too long: set CAPSULE_HOME to a shorter one" } }
+    let over: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let no: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let r = scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        for _ in 0..HANDS { ts.push(fork { loop {
+            let c = std.sys.Unix.accept(l) catch { _ => break }
+            if (over.with { mut o => o }) { std.sys.Net.close_quiet(move c); break }
+            serve(c, sites, no)
+            std.sys.Net.close_quiet(move c)
+        } }) }
+        let r: Result<Ended, Refused> = try { .Ok(Jail.run(cell)?) } catch { e => .Err(e) }
+        over.with { mut o => o = true }
+        // So that it looks up.
+        for _ in 0..HANDS { if move (try std.sys.Unix.connect(path)) is .Ok(c) { std.sys.Net.close_quiet(move c) } }
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+        r
+    }
+    std.sys.Net.close_quiet(move l)
+    let _ = std.sync.Mutex.into_inner(move over)
+    for h in std.sync.Mutex.into_inner(move no) { if !blocked.contains(h) { blocked.push(h.clone()) } }
+    match move r { .Ok(e) => e, .Err(e) => fail e }
+}
+fn refuse(c: std.os.Fd, status: str, why: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 $status\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: ${why.len()}\r\n\r\n$why").view_of()) }
+
+/// One connection of a program that takes this for a proxy.
+fn serve(c: std.os.Fd, sites: Vec<Site>, no: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.new()
+    let n = head_of(c, mut buf) ?? 0
+    if n == 0 { return }
+    let head = std.text.from_utf8_lossy(buf.view_of()[0..n - 4])
+    let lines = head.split("\r\n")
+    let w = lines[0].split(" ")
+    if w.len() != 3 { refuse(c, "400 Bad Request", "capsule: that is no request to a proxy\n"); return }
+    let tunnel = w[0] == "CONNECT"
+    let rest = if tunnel { w[1].clone() } else if w[1].starts_with("http://") { w[1][7..w[1].len()].clone() } else { refuse(c, "400 Bad Request", "capsule: only http and https are taken on\n"); return }
+    let (place, path) = match try rest.find("/") { .Ok(i) => (rest[0..i].clone(), rest[i..rest.len()].clone()), .Err(_) => (rest.clone(), "/") }
+    let (host, port) = match try place.rfind(":") { .Ok(i) => (place[0..i].clone(), std.num.parse_u64(place[i + 1..place.len()].clone()) ?? 0), .Err(_) => (place.clone(), if tunnel { 443u64 } else { 80u64 }) }
+    if !may(sites, host, port) {
+        let name = if port == 80 || port == 443 { host.clone() } else { "$host:$port" }
+        no.with { mut v => if v.len() < 100 { v.push(name.clone()) } }
+        refuse(c, "403 Forbidden", "capsule: blocked: $name is not among the sites this sandbox may reach\n")
+        return
+    }
+    let o = reach(host, port) ?? { refuse(c, "502 Bad Gateway", "capsule: $host:$port does not answer\n"); return }
+    if tunnel { join(c, o, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n").view_of(), buf.view_of()[n..buf.len()]) }
+    else {
+        // One request for each connection, so that the next is looked at, too.
+        let out = "${w[0]} $path ${w[2]}\r\nconnection: close\r\n"
+        for i in 1..lines.len() { let k = lines[i].lower(); if !k.starts_with("connection:") && !k.starts_with("proxy-") { out.push(lines[i]); out.push("\r\n") } }
+        out.push("\r\n")
+        let first: Vec<u8> = std.bytes.of_str(out).view_of().to_vec()
+        first.append_copy(buf.view_of()[n..buf.len()].to_vec())
+        join(c, o, [], first.view_of())
+    }
+    std.sys.Net.close_quiet(move o)
+}
+fn reach(host: str, port: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Dns } {
+    // Whoever allows an address, or this machine by name, means it.
+    let meant = host == "localhost" || ipv4(host) is .Some(_)
+    let all: Vec<str> = []
+    if host == "localhost" { all.push("127.0.0.1") } else if meant { all.push(host.clone()) } else { all = std.sys.Dns.resolve(host) ?? [] }
+    for a in all {
+        let .Some(ip) = ipv4(a) else { continue }
+        if near(ip) && !meant { continue }
+        if (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: ip }, port.to_u16()), .Some(std.os.Timespec { sec: 15, nsec: 0 }))) is .Ok(fd) { return .Some(move fd) }
+    }
+    .None
+}

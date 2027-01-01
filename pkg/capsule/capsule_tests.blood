@@ -1,0 +1,43 @@
+/// What can be tried without a sandbox. All else is in `apps/capsule/check.sh`.
+namespace capsule
+
+test "a site is reached by its name and port, and no other" {
+    let s = [site_of("registry.npmjs.org")?, site_of("*.example.com")?, site_of("localhost:5432")?]
+    let v: Vec<Site> = []
+    for x in s { v.push(Site { host: x.host.clone(), port: x.port, below: x.below }) }
+    assert may(v, "registry.npmjs.org", 443) && may(v, "Registry.NPMJS.org", 80) && may(v, "a.b.example.com", 443) && may(v, "localhost", 5432)
+    assert !may(v, "registry.npmjs.org", 22) && !may(v, "npmjs.org", 443) && !may(v, "example.com", 443) && !may(v, "badexample.com", 443) && !may(v, "localhost", 443) && !may(v, "registry.npmjs.org.evil.com", 443)
+    for bad in ["", "https://x.org", "x.org/", "x.org:0", "x.org:99999", "x.org:y", "a.*.org", "*"] { assert try { let _ = site_of(bad)?; false } catch { _ => true } }
+}
+test "addresses near by are known" {
+    for a in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1"] { assert near(ipv4(a) ?? 0u32) }
+    for a in ["1.1.1.1", "172.32.0.1", "172.15.0.1", "100.128.0.1", "192.167.1.1"] { assert !near(ipv4(a) ?? 0u32) }
+    assert ipv4("1.2.3") is .None && ipv4("1.2.3.256") is .None && ipv4("x") is .None
+}
+test "links that lead out are told from those that do not" {
+    assert link_out("a", "/etc") && link_out("a", "..") && link_out("a/b", "../../x") && link_out("a/b", "c/../../../x")
+    assert !link_out("a", "b") && !link_out("a/b", "../x") && !link_out("a/b", "./c/../../x")
+}
+test "nothing of git, and no odd path, gets out" {
+    assert in_git(".git/hooks/x") && in_git("a/.GIT/x") && in_git(".git") && !in_git(".gitignore") && !in_git("a.git/x")
+    assert plain("a/b") && !plain("../a") && !plain("a/../b") && !plain("/a") && !plain("a//b") && !plain("")
+}
+fn link_out(path: str, to: str) -> bool { leads_out(Change { path: path.clone(), kind: .Added, left: .No, now: .Some(Entry { rel: path.clone(), kind: LINK, mode: 0, mark: Mark {}, to: to.clone() }) }) }
+test "a lock that has been let go is free, whatever other threads are starting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("capsule")?
+        defer std.test.TempDir.close_quiet(move td)
+        let store = std.test.TempDir.join(td, "s")?
+        std.sys.Fs.make_dir_all("$store/boxes/x")?
+        let over: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+        let failed: u64 = 0
+        scope {
+            let t = fork { while !(over.with { mut o => o }) { let _ = try std.sys.Process.run_status(std.sys.command("true")) } }
+            for _ in 0..20_000 { match move (try locked(store, "x")) { .Ok(l) => unlock(move l), .Err(_) => failed += 1 } }
+            over.with { mut o => o = true }
+            std.tasks.Task.join_ok(move t)
+        }
+        let _ = std.sync.Mutex.into_inner(move over)
+        assert failed == 0
+    }
+}
