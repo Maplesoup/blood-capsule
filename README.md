@@ -18,11 +18,12 @@ It works with the ordinary Blood, 0.0.30, and on Linux only.
 
 ## Getting started
 
-Install [Blood](https://blood-lang.org) 0.0.30, and [bubblewrap](https://github.com/containers/bubblewrap) 0.11 or later.
+For Linux on x86-64, with Clang, and [bubblewrap](https://github.com/containers/bubblewrap) 0.11 or later. It works with the ordinary [Blood](https://blood-lang.org) 0.0.30.
 
 ```sh
 git clone https://github.com/Maplesoup/blood-capsule && cd blood-capsule
-sh setup.sh                    # fetches what it is built with into this folder
+sh setup.sh                    # fetches the compiler and what else it is built with into this folder
+export PATH="$PWD/bin:$PATH"
 blood test pkg/capsule
 ```
 
