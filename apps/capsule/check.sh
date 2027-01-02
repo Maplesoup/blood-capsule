@@ -1,6 +1,6 @@
 #!/bin/sh
-# Tries `sandbox` for real, in a folder in /tmp that it leaves there: breaking out, changes on both sides, being cut short, limits, sites, many at once.
-# It takes `bwrap` 0.11 or later, git, python3 and curl.   sh apps/capsule/check.sh [FOLDER WITH THE COMMAND `sandbox`]
+# Tries `capsule` for real, in a folder in /tmp that it leaves there: breaking out, changes on both sides, being cut short, limits, sites, many at once.
+# It takes `bwrap` 0.11 or later, git, python3 and curl.   sh apps/capsule/check.sh [FOLDER WITH THE COMMAND `capsule`]
 set -u; OLD=${1:-}; cd "$(dirname "$0")/../.."; D=$(mktemp -d /tmp/sandboxes.XXXXXX); echo "in $D"; PS=""
 trap 'kill $PS 2>/dev/null || true' EXIT
 if [ -n "$OLD" ]; then PATH="$OLD:$PATH"; else mkdir "$D/bin"; blood build capsuleapp.main --release -o "$D/bin/capsule" > "$D/log" 2>&1 || { cat "$D/log"; exit 1; }; PATH="$D/bin:$PATH"; fi
@@ -75,6 +75,8 @@ y"; yes_ $S discard w; yes_ $S discard x; echo "sites"; new sites; mkdir "$D/www
 yes_ $S open . x --site localhost:8391 --site "$(hostname):8391" --site '*.example.com'
 is "$($S run x 'curl -s http://localhost:8391/h')" hello; is "$($S run x 'curl -s --noproxy "" -p http://localhost:8391/h')" hello
 is "$($S run x 'for i in $(seq 1 40); do curl -s http://localhost:8391/h & done; wait' | grep -c hello)" 40
+yes_ $S open . p $(for i in 8391 8401 8402 8403 8404 8405 8406; do echo --site localhost:$i; done); is "$($S run p 'curl -s --noproxy "" -m 5 http://localhost:8391/h')" hello; yes_ $S discard p
+head -c 60000000 /dev/urandom > "$D/www/big"; is "$($S run x 'for i in 1 2 3; do curl -s http://localhost:8391/big | sha256sum & done; wait' | sort -u)" "$(sha256sum < "$D/www/big")"
 no_ 'blocked: npmjs.org' $S run x 'curl -s -f https://npmjs.org/'; said -- '--site npmjs.org'; no_ 'blocked: example.com' $S run x 'curl -sf http://example.com/'
 no_ 'blocked: localhost:8392' $S run x 'curl -sf --noproxy "" http://localhost:8392/'
 [ "$(hostname)" = localhost ] || { $S run x "curl -s --noproxy '' http://$(hostname):8391/h" > "$D/said"; said 'does not answer'; }

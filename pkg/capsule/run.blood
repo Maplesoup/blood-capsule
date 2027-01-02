@@ -5,11 +5,11 @@ namespace capsule
 pub const MOST_TEXT: u64 = 200_000
 
 /// Runs `command` with `/bin/sh` in the folder of the sandbox, and waits for its end.
-pub fn run(b: Box, command: str) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } { run_in(b, command, false)? }
+pub fn run(b: Box, command: str) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } { run_in(b, command, false)? }
 /// The same, but what it writes goes to whoever started this program, as it comes.
-pub fn run_shown(b: Box, command: str) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } { run_in(b, command, true)? }
+pub fn run_shown(b: Box, command: str) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } { run_in(b, command, true)? }
 
-fn run_in(b: Box, command: str, shown: bool) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+fn run_in(b: Box, command: str, shown: bool) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
     let store = home()?
     let l = locked(store, b.name)?
     defer unlock(move l)
@@ -17,12 +17,14 @@ fn run_in(b: Box, command: str, shown: bool) -> Ran needs { Jail, std.sys.Fs, st
     started(store, n, command, [], shown)?
 }
 
-fn cell_of(store: str, b: Box, command: str) -> Cell needs { std.sys.Fs } fails { Refused } { cell_with(store, b, command, [])? }
 /// What is needed for `command` in `b`, whose lock the caller has. `under`: layers of another sandbox, whose home folder is seen as well.
-fn cell_with(store: str, b: Box, command: str, under: Vec<str>) -> Cell needs { std.sys.Fs } fails { Refused } {
+fn cell_of(store: str, b: Box, command: str, under: Vec<str>) -> Cell needs { std.sys.Fs } fails { Refused } {
     let d = box_dir(store, b.name)
     let user = user_home()
-    for x in [b.layers.clone(), [b.top.clone()]] { for y in x { if !is_dir(layer_dir(store, y)) { fail Refused { why: "what was changed in `${b.name}` is gone${if y.starts_with("m") { ", as it was in memory and the machine has been started anew" } else { "" }}: discard it" } } } }
+    for y in layers_of(b) {
+        if is_dir(layer_dir(store, y)) { continue }
+        fail Refused { why: "what was changed in `${b.name}` is gone${if y.starts_with("m") { ", as it was in memory and the machine has been started anew" } else { "" }}: discard it" }
+    }
     let ats: Vec<str> = [user.clone(), b.folder.clone()]
     ats.append_cloned(b.rules.cache.clone())
     let places: Vec<Place> = []
@@ -41,9 +43,9 @@ fn cell_with(store: str, b: Box, command: str, under: Vec<str>) -> Cell needs { 
     env.append_cloned(b.rules.env.clone())
     Cell { places, read: b.rules.read.clone(), write: b.rules.write.clone(), show: [], tmp: "$d/tmp", run: "$d/run", folder: b.folder.clone(), command: command.clone(), env, seconds: b.rules.seconds, memory: b.rules.memory, processes: b.rules.processes, out: "$d/out", pid: "$d/pid" }
 }
-fn started(store: str, b: Box, command: str, under: Vec<str>, shown: bool) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+fn started(store: str, b: Box, command: str, under: Vec<str>, shown: bool) -> Ran needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
     let d = box_dir(store, b.name)
-    let c = cell_with(store, b, command, under)?
+    let c = cell_of(store, b, command, under)?
     if shown { c.out = "" }
     let sites: Vec<Site> = []
     for s in b.rules.sites { sites.push(site_of(s)?) }
@@ -55,44 +57,45 @@ fn started(store: str, b: Box, command: str, under: Vec<str>, shown: bool) -> Ra
         for k in ["no_proxy", "NO_PROXY"] { c.env.push((k.clone(), "localhost,127.0.0.1,::1")) }
         c.env.push(("NODE_USE_ENV_PROXY", "1"))
     }
-    let (over, full): (std.sync.Mutex<bool>, std.sync.Mutex<bool>) = (std.sync.Mutex.new(false), std.sync.Mutex.new(false))
+    let over: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let full = std.sync.Mutex.new(false)
     let room = b.rules.space * 1_048_576
-    let top = layer_dir(store, b.top)
     let r = scope {
-        let w = fork { if room > 0 { watch(top, room, c.pid, over, full) } }
+        let w: Option<std.tasks.Task<(), std.tasks.NoError>> = if room > 0 { .Some(fork { watch(layer_dir(store, b.top), room, c.pid, over, full) }) } else { .None }
         let r = if sites.is_empty() { try Jail.run(c) } else { try with_door("$d/run/door", sites, mut blocked, c) }
-        over.with { mut o => o = true }
-        std.tasks.Task.join_ok(move w)
+        std.sync.Channel.close(over)
+        if move w is .Some(t) { std.tasks.Task.join_ok(move t) }
         r
     }
-    let _ = std.sync.Mutex.into_inner(move over)
+    std.sync.Channel.release<bool>(move over)
     let full = std.sync.Mutex.into_inner(move full)
     let ended = match move r { .Ok(e) => e, .Err(e) => { if !full { fail e }; Ended { code: .Some(137i32) } } }
     let text = if shown { "" } else { end_of("$d/out") }
     match ended.code { .Some(code) => Ran { code, text, blocked, full }, .None => Ran { code: 124, text, timed_out: true, blocked } }
 }
-/// Ends the command when more than `room` bytes have been written.
-fn watch(top: str, room: u64, pid: str, over: std.sync.Mutex<bool>, full: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let rest: i64 = 200
-    while !(over.with { mut o => o }) {
-        std.sys.Clock.sleep(std.time.millis(20))
-        rest -= 20
-        if rest > 0 { continue }
+/// Ends the command when more than `room` bytes have been written. It stops when `over` is closed.
+fn watch(top: str, room: u64, pid: str, over: std.sync.Channel<bool>, full: std.sync.Mutex<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let rest: u64 = 200_000_000
+    while over.recv_timeout(rest) is .Err(.Timeout) {
         let began = std.sys.Clock.wall().ns
         if written_in(top) > room {
             full.with { mut f => f = true }
-            let p = std.num.parse_u64((std.sys.Fs.read_text(pid) ?? "").trim().clone()) ?? 0
+            let p = std.num.parse_u64((std.sys.Fs.read_text(pid) ?? "").trim()) ?? 0
             if p > 1 { let _ = try std.sys.Process.kill(p, 9i32) }
             return
         }
         // Most of the time is for the command, however many files there are.
-        rest = std.num.max(200i64, ((std.sys.Clock.wall().ns - began) / 1_000_000) * 10)
+        rest = std.num.max(200_000_000, std.num.max(std.sys.Clock.wall().ns - began, 0).to_u64() * 10)
     }
 }
 fn written_in(dir: str) -> u64 needs { std.sys.Fs } {
     let n: u64 = 0
     let todo: Vec<str> = [dir.clone()]
-    while (try todo.pop()) is .Ok(d) { for e in std.sys.Fs.list(d) ?? [] { if e.kind == .Dir { todo.push("$d/${e.name}") } else if e.kind == .File { if (try std.sys.Fs.stat("$d/${e.name}")) is .Ok(s) { n += s.len } } } }
+    while (try todo.pop()) is .Ok(d) {
+        for e in std.sys.Fs.list(d) ?? [] {
+            if e.kind == .Dir { todo.push("$d/${e.name}") } else if e.kind == .File { if (try std.sys.Fs.stat("$d/${e.name}")) is .Ok(s) { n += s.len } }
+        }
+    }
     n
 }
 fn end_of(path: str) -> str needs { std.sys.Fs } {

@@ -7,11 +7,11 @@ namespace capsule
 /// `port` 0: 80 and 443. `below`: all names that end in `.host`.
 struct Site { host: str, port: u64, below: bool }
 const BRIDGE: u64 = 3128
-/// How many connections there may be at once.
+/// How many connections a sandbox may have at once. Each takes a thread while it lasts, and a program has 250.
 const HANDS: u64 = 64
 
 fn site_of(s: str) -> Site fails { Refused } {
-    let (host, port) = match try s.rfind(":") { .Ok(i) => (s[0..i].clone(), std.num.parse_u64(s[i + 1..s.len()].clone()) ?? 0), .Err(_) => (s.clone(), 0u64) }
+    let (host, port) = match try s.rfind(":") { .Ok(i) => (s[0..i].clone(), std.num.parse_u64(s[i + 1..s.len()]) ?? 0), .Err(_) => (s.clone(), 0u64) }
     let below = host.starts_with("*.")
     if below { host = host[2..host.len()].clone() }
     if host == "" || s.contains("/") || host.contains("*") || (s.contains(":") && (port == 0 || port > 65_535)) { fail Refused { why: "`$s` is no site: give a host such as `registry.npmjs.org`, `*.npmjs.org` or `localhost:5432`" } }
@@ -28,7 +28,7 @@ fn ipv4(s: str) -> Option<u32> {
     let w = s.split(".")
     if w.len() != 4 { return .None }
     let a = 0u32
-    for p in w { let n = std.num.parse_u64(p.clone()) ?? { return .None }; if n > 255 { return .None }; a = (a << 8) | n.to_u32() }
+    for p in w { let n = std.num.parse_u64(p) ?? { return .None }; if n > 255 { return .None }; a = (a << 8) | n.to_u32() }
     .Some(a)
 }
 
@@ -47,49 +47,117 @@ fn bridged(command: str, sites: Vec<Site>) -> str {
 }
 fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
 
+/// Attends to what comes in at `l` until `over`: in the sandbox at one of its ports, and outside, where `port` is 0, at the door. A thread is begun when
+/// there is a connection and nobody free for it, and there are at most `hands`.
+fn attend(l: std.os.Fd, port: u64, hands: u64, sites: Vec<Site>, no: std.sync.Mutex<Vec<str>>, over: std.sync.Mutex<bool>) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
+    let line: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    // How many have nothing to do, and nothing coming either.
+    let free = std.sync.Mutex.new(0u64)
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+        loop {
+            let c = std.sys.Net.accept(l) catch { _ => break }
+            if over.with({ mut o => o }) { std.sys.Net.close_quiet(move c); break }
+            let taken = free.with { mut n => if n > 0 { n -= 1; true } else { false } }
+            if !taken && ts.len() < hands {
+                ts.push(fork { loop {
+                    let c = line.recv() catch { _ => break }
+                    if port == 0 { serve(c, sites, no) } else { through(c, port) }
+                    std.sys.Net.close_quiet(move c)
+                    free.with { mut n => n += 1 }
+                } })
+            }
+            if move line.send(move c) is .Err(.Full { item } | .Closed { item }) { std.sys.Net.close_quiet(move item) }
+        }
+        std.sync.Channel.close(line)
+        for t in move ts { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain<std.os.Fd>(move line) { move c => std.sys.Net.close_quiet(move c) }
+    let _ = std.sync.Mutex.into_inner(move free)
+}
+
 /// In the sandbox: listens at these ports, and takes all to the door.
-pub fn bridge(ports: Vec<u64>) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.tasks.Tasks } {
+pub fn bridge(ports: Vec<u64>) needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
     let ls: Vec<std.os.Fd> = Vec.new()
     for p in ports { if move (try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, p.to_u16()), std.sys.ListenOptions {})) is .Ok(l) { ls.push(move l) } }
     // Whoever waits for that sees that this has ended without it.
-    if ls.len() == ports.len() { let _ = try std.sys.Fs.write("/run/sandbox/ready", []) } else { for l in move ls { std.sys.Net.close_quiet(move l) }; return }
+    if ls.len() == ports.len() { let _ = try std.sys.Fs.write_atomic("/run/sandbox/ready", []) } else { for l in move ls { std.sys.Net.close_quiet(move l) }; return }
+    let never: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let no: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    // The ports share them. The one for the proxy is the first.
+    let others = ls.len() - 1
+    let each = if others == 0 { 0u64 } else { std.num.max(HANDS / others, 1) }
     scope {
-        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
-        for i in 0..ls.len() {
-            let port = ports[i]
-            for _ in 0..HANDS {
-                ts.push(fork { while true {
-                    let c = std.sys.Net.accept(ls[i]) catch { _ => continue }
-                    let o = std.sys.Unix.connect("/run/sandbox/door") catch { _ => { std.sys.Net.close_quiet(move c); continue } }
-                    let go = if port == BRIDGE { true } else { try { std.sys.Net.send(o, std.bytes.of_str("CONNECT localhost:$port HTTP/1.1\r\n\r\n").view_of())?; let h = std.bytes.Bytes.new(); let _ = head_of(o, mut h)?; h.view_of().len() > 12 && h.view_of()[9] == 50u8 } catch { _ => false } }
-                    if go { join(c, o, [], []) }
-                    std.sys.Net.close_quiet(move o); std.sys.Net.close_quiet(move c)
-                } })
-            }
-        }
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = [fork { attend(ls[i], ports[i], if i == 0 { HANDS } else { each }, [], no, never) } for i in 0..ls.len()]
         for t in move ts { std.tasks.Task.join_ok(move t) }
     }
+    let _ = std.sync.Mutex.into_inner(move never)
+    let _ = std.sync.Mutex.into_inner(move no)
     for l in move ls { std.sys.Net.close_quiet(move l) }
 }
-
-/// Takes what comes from each to the other until both have ended. `to_a` and `to_b` go first.
-fn join(a: std.os.Fd, b: std.os.Fd, to_a: [u8], to_b: [u8]) needs { std.sys.Net, std.tasks.Tasks } {
-    let _ = try { if to_a.len() > 0 { std.sys.Net.send(a, to_a)? }; if to_b.len() > 0 { std.sys.Net.send(b, to_b)? } }
-    scope {
-        let t = fork { pour(a, b) }
-        pour(b, a)
-        std.tasks.Task.join_ok(move t)
-    }
+/// Takes a connection that came in at `port` to the door.
+fn through(c: std.os.Fd, port: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let o = std.sys.Unix.connect("/run/sandbox/door") catch { _ => return }
+    let go = port == BRIDGE || try {
+        std.sys.Net.send(o, std.bytes.of_str("CONNECT localhost:$port HTTP/1.1\r\n\r\n").view_of())?
+        let h = std.bytes.Bytes.new()
+        let _ = head_of(o, mut h)?
+        h.view_of().len() > 12 && h.view_of()[9] == 50u8
+    } catch { _ => false }
+    if go { join(c, o, [], []) }
+    std.sys.Net.close_quiet(move o)
 }
-fn pour(from: std.os.Fd, to: std.os.Fd) needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.new()
-    loop {
-        buf.clear()
-        let n = std.sys.Net.recv_upto(from, mut buf, 65_536) ?? 0
-        if n == 0 { break }
-        if !(try { std.sys.Net.send(to, buf.view_of())?; true } catch { _ => false }) { break }
+
+/// What goes one way, and has not been taken yet.
+struct Way { held: std.bytes.Bytes, at: u64 = 0, ended: bool = false }
+/// Takes what comes from each to the other until both have ended. `to_a` and `to_b` go first.
+fn join(a: std.os.Fd, b: std.os.Fd, to_a: [u8], to_b: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let (x, y) = (Way { held: std.bytes.Bytes.new() }, Way { held: std.bytes.Bytes.new() })
+    x.held.push_bytes(to_b)
+    y.held.push_bytes(to_a)
+    let p = std.sys.Poll.open() catch { _ => return }
+    let _ = try {
+        std.sys.Net.set_nonblocking(a, true)?
+        std.sys.Net.set_nonblocking(b, true)?
+        let (had_a, had_b) = (std.sys.Interest.empty(), std.sys.Interest.empty())
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(2)
+        loop {
+            let (more, back) = (pour(a, b, mut x), pour(b, a, mut y))
+            if !more && !back { break }
+            wait_for(mut p, a, wanted(x, y), mut had_a)?
+            wait_for(mut p, b, wanted(y, x), mut had_b)?
+            let _ = std.sys.Poll.wait(mut p, mut out, .None)?
+        }
     }
+    let _ = try std.sys.Poll.close(mut p)
+}
+/// Takes over what there is, as far as that goes without waiting. `false` when this way has ended.
+fn pour(from: std.os.Fd, to: std.os.Fd, mut w: Way) -> bool needs { std.sys.Net } {
+    if w.ended { return false }
+    let _ = try {
+        loop {
+            while w.at < w.held.len() { w.at += std.sys.Net.send_from(to, w.held, w.at)? }
+            w.held.clear()
+            w.at = 0
+            if std.sys.Net.recv_upto(from, mut w.held, 65_536)? == 0 { break }
+        }
+    } catch { e => if e.kind == .WouldBlock { return true } }
+    // The other way goes on, whatever has become of this one.
+    w.ended = true
+    w.held.clear()
     let _ = try std.sys.Net.shutdown_write(to)
+    false
+}
+/// What to wait for at one side: `w` is what comes from there, and `back` what goes there.
+fn wanted(w: Way, back: Way) -> std.sys.Interest {
+    let i = if !w.ended && w.held.len() == 0 { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    if back.at < back.held.len() { i.with(.Writable) } else { i }
+}
+fn wait_for(mut p: std.sys.Poller, fd: std.os.Fd, now: std.sys.Interest, mut had: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if now == had { return }
+    let (n, token) = (fd.borrow().raw_fd(), std.sys.Token { raw: 0 })
+    if had.is_empty() { std.sys.Poll.register(mut p, n, token, now)? } else if now.is_empty() { std.sys.Poll.deregister(mut p, n)? } else { std.sys.Poll.modify(mut p, n, token, now)? }
+    had = now
 }
 /// Reads until the empty line, and answers how long that head is.
 fn head_of(c: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -102,24 +170,18 @@ fn head_of(c: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net }
 }
 
 /// Runs `cell` while the door at `path` is open.
-fn with_door(path: str, sites: Vec<Site>, mut blocked: Vec<str>, cell: Cell) -> Ended needs { Jail, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+fn with_door(path: str, sites: Vec<Site>, mut blocked: Vec<str>, cell: Cell) -> Ended needs { Jail, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } fails { Refused } {
     let _ = try std.sys.Fs.remove(path)
     let l = std.sys.Unix.listen_with_mode(path, 128i32, 0o600u32) catch { e => fail Refused { why: "`$path` can not be opened: $e. The path may be too long: set CAPSULE_HOME to a shorter one" } }
     let over: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     let no: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let r = scope {
-        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
-        for _ in 0..HANDS { ts.push(fork { loop {
-            let c = std.sys.Unix.accept(l) catch { _ => break }
-            if (over.with { mut o => o }) { std.sys.Net.close_quiet(move c); break }
-            serve(c, sites, no)
-            std.sys.Net.close_quiet(move c)
-        } }) }
-        let r: Result<Ended, Refused> = try { .Ok(Jail.run(cell)?) } catch { e => .Err(e) }
+        let t = fork { attend(l, 0, HANDS, sites, no, over) }
+        let r = try Jail.run(cell)
         over.with { mut o => o = true }
         // So that it looks up.
-        for _ in 0..HANDS { if move (try std.sys.Unix.connect(path)) is .Ok(c) { std.sys.Net.close_quiet(move c) } }
-        for t in move ts { std.tasks.Task.join_ok(move t) }
+        if move (try std.sys.Unix.connect(path)) is .Ok(c) { std.sys.Net.close_quiet(move c) }
+        std.tasks.Task.join_ok(move t)
         r
     }
     std.sys.Net.close_quiet(move l)
@@ -130,7 +192,7 @@ fn with_door(path: str, sites: Vec<Site>, mut blocked: Vec<str>, cell: Cell) -> 
 fn refuse(c: std.os.Fd, status: str, why: str) needs { std.sys.Net } { let _ = try std.sys.Net.send(c, std.bytes.of_str("HTTP/1.1 $status\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: ${why.len()}\r\n\r\n$why").view_of()) }
 
 /// One connection of a program that takes this for a proxy.
-fn serve(c: std.os.Fd, sites: Vec<Site>, no: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Dns, std.tasks.Tasks } {
+fn serve(c: std.os.Fd, sites: Vec<Site>, no: std.sync.Mutex<Vec<str>>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
     let buf = std.bytes.Bytes.new()
     let n = head_of(c, mut buf) ?? 0
     if n == 0 { return }
@@ -141,7 +203,7 @@ fn serve(c: std.os.Fd, sites: Vec<Site>, no: std.sync.Mutex<Vec<str>>) needs { s
     let tunnel = w[0] == "CONNECT"
     let rest = if tunnel { w[1].clone() } else if w[1].starts_with("http://") { w[1][7..w[1].len()].clone() } else { refuse(c, "400 Bad Request", "capsule: only http and https are taken on\n"); return }
     let (place, path) = match try rest.find("/") { .Ok(i) => (rest[0..i].clone(), rest[i..rest.len()].clone()), .Err(_) => (rest.clone(), "/") }
-    let (host, port) = match try place.rfind(":") { .Ok(i) => (place[0..i].clone(), std.num.parse_u64(place[i + 1..place.len()].clone()) ?? 0), .Err(_) => (place.clone(), if tunnel { 443u64 } else { 80u64 }) }
+    let (host, port) = match try place.rfind(":") { .Ok(i) => (place[0..i].clone(), std.num.parse_u64(place[i + 1..place.len()]) ?? 0), .Err(_) => (place.clone(), if tunnel { 443u64 } else { 80u64 }) }
     if !may(sites, host, port) {
         let name = if port == 80 || port == 443 { host.clone() } else { "$host:$port" }
         no.with { mut v => if v.len() < 100 { v.push(name.clone()) } }

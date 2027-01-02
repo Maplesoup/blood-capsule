@@ -11,25 +11,37 @@ namespace capsule
 ///
 /// A file that was changed on both sides is never written over: then nothing is applied, and it says which. If it is cut short, do it again: what has
 /// been written already is as it should be.
-pub fn apply(b: Box, check: str, also: Vec<str>) -> Applied needs { Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+pub fn apply(b: Box, check: str, also: Vec<str>) -> Applied needs { Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
     let store = home()?
+    let also: Vec<str> = [trimmed(a) for a in also]
     let (done, left): (Vec<Change>, Vec<Change>) = ([], [])
     let l = locked(store, b.name)?
     defer unlock(move l)
     let n = find(b.name)?
     for c in changes_of(store, n)? {
-        let named = c.left == .Ignored && also.any({ a => let x = trimmed(a); c.path == x || c.path.starts_with("$x/") })
+        let named = c.left == .Ignored && also.any({ a => is_in(c.path, a) })
         if c.left == .No || named { done.push(c.clone()) } else { left.push(c.clone()) }
     }
-    for a in also { let x = trimmed(a); if !done.any({ c => c.path == x || c.path.starts_with("$x/") }) { fail Refused { why: "nothing at `$a` has been changed in `${b.name}`" } } }
+    for a in also { if !done.any({ c => is_in(c.path, a) }) { fail Refused { why: "nothing at `$a` has been changed in `${b.name}`" } } }
     if done.is_empty() { return Applied { done, left } }
     // At first others may apply while the check runs. Whoever has lost a round to them keeps them waiting in the next, or might never get there.
-    for round in 0..4 { if round == 0 { if tried(store, n, done, check, false)? { return Applied { done, left } } } else { let l = turn(n.folder)?; defer unlock(move l); if tried(store, n, done, check, true)? { return Applied { done, left } } } }
+    if tried(store, n, done, check, false)? { return Applied { done, left } }
+    for _ in 0..3 {
+        let l = turn(n.folder)?
+        defer unlock(move l)
+        if tried(store, n, done, check, true)? { return Applied { done, left } }
+    }
     fail Refused { why: "nothing was applied: `${n.folder}` changes all the time while the check runs. Try again when nobody works there" }
 }
-fn tried(store: str, n: Box, done: Vec<Change>, check: str, mine: bool) -> bool needs { Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+fn tried(store: str, n: Box, done: Vec<Change>, check: str, mine: bool) -> bool needs { Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
     // Where the check will run. It also keeps this copy of the folder from being cleaned away.
-    let t = { let s = store_lock(store)?; defer unlock(move s); let t = Box { name: "check-${some_name()}", folder: n.folder.clone(), snap: snapshot_held(store, n.folder)?, rules: n.rules.clone(), top: new_layer(store, n.rules.in_memory)? }; save(store, t)?; t }
+    let t = {
+        let s = store_lock(store)?
+        defer unlock(move s)
+        let t = Box { name: "check-${some_name()?}", folder: n.folder.clone(), snap: snapshot_held(store, n.folder)?, rules: n.rules.clone(), top: new_layer(store, n.rules.in_memory)? }
+        save(store, t)?
+        t
+    }
     let r = try once(store, n, t, done, check, mine)
     let _ = try std.sys.Fs.remove("${box_dir(store, t.name)}/box")
     remove_all(box_dir(store, t.name))
@@ -37,7 +49,7 @@ fn tried(store: str, n: Box, done: Vec<Change>, check: str, mine: bool) -> bool 
     match move r { .Ok(applied) => applied, .Err(e) => fail e }
 }
 /// Whether the folder was still what has been checked, and has the changes now.
-fn once(store: str, n: Box, t: Box, done: Vec<Change>, check: str, mine: bool) -> bool needs { Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+fn once(store: str, n: Box, t: Box, done: Vec<Change>, check: str, mine: bool) -> bool needs { Jail, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
     let moved = moved_since(store, n, t.snap, done)?
     let both = overlap(moved, done)
     if !both.is_empty() { fail Refused { why: "nothing was applied: ${listed(first(both))} ${if both.len() == 1 { "was" } else { "were" }} changed in `${n.folder}`, too, since `${n.name}` was opened. Open another sandbox on the folder as it is now, and do there what is missing", cause: .Clash } }
@@ -60,7 +72,6 @@ fn turn(folder: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { Refused }
     let _ = try std.sys.Fs.lock(fd, .Exclusive)
     fd
 }
-fn trimmed(p: str) -> str { let x = if p.starts_with("./") { p[2..p.len()].clone() } else { p.clone() }; while x.len() > 1 && x.ends_with("/") { x = x[0..x.len() - 1].clone() }; x }
 fn first(v: Vec<str>) -> Vec<str> { let out: Vec<str> = []; for x in v { if out.len() == 8 { out.push("and ${v.len() - 8} more"); break }; out.push("`$x`") }; out }
 
 /// Paths where the folder is no longer what it was, other than by what is to be applied: that may be there from an earlier try.
@@ -73,17 +84,18 @@ fn moved_since(store: str, b: Box, snap: str, done: Vec<Change>) -> Vec<str> nee
     // What is made anew all the time says nothing about the project.
     let ig = ignored_by(store, snap, there, Map.new())
     let mine: Map<str, Change> = Map.new()
-    for c in done { mine.insert(c.path.clone(), c.clone()) }
+    // Folders that something is applied to.
+    let into: Map<str, bool> = Map.new()
+    for c in done { mine.insert(c.path.clone(), c.clone()); if c.kind != .Removed { all_above(mut into, c.path) } }
     let out: Vec<str> = []
-    let look: Vec<str> = [k.clone() for (k, _) in is.entries()]
-    for (k, _) in was.entries() { if !is.contains(k) { look.push(k.clone()) } }
+    let look = is.keys()
+    for k in was.keys() { if !is.contains(k) { look.push(k.clone()) } }
     for p in look {
         if in_git(p) { continue }
         let (x, y) = (was.lookup(p), is.lookup(p))
         if alike(store, b.snap, x, snap, y) || (!mine.contains(p) && is_ignored(ig, p, if y is .Some(e) { .Some(e.clone()) } else { x.clone() })) { continue }
         if mine.lookup(p) is .Some(c) { if there_already("$store/snaps/$snap/tree/$p", y, c) { continue } }
-        // A folder that something is applied to.
-        if x is .None { if y is .Some(e) { if e.kind == DIR && done.any({ c => c.path.starts_with("$p/") && !(c.kind == .Removed) }) { continue } } }
+        if x is .None { if y is .Some(e) { if e.kind == DIR && into.contains(p) { continue } } }
         out.push(p.clone())
     }
     out.sort()
@@ -106,21 +118,22 @@ fn there_already(path: str, is: Option<Entry>, c: Change) -> bool needs { std.sy
 }
 /// Changes in one place, or one of them above the other. That something is new in a folder where something else is new does no harm.
 fn overlap(moved: Vec<str>, done: Vec<Change>) -> Vec<str> {
-    let out: Vec<str> = []
-    for m in moved { if done.any({ c => c.path == m || m.starts_with("${c.path}/") || (c.path.starts_with("$m/")) }) { out.push(m.clone()) } }
-    out
+    let (mine, over): (Map<str, bool>, Map<str, bool>) = (Map.new(), Map.new())
+    for c in done { mine.insert(c.path.clone(), true); all_above(mut over, c.path) }
+    moved.filter { m => if over.contains(m) { return true }; let p = m.clone(); while p != "" { if mine.contains(p) { return true }; p = above(p) }; false }
 }
+/// Adds the folders that `path` is in.
+fn all_above(mut to: Map<str, bool>, path: str) { let p = above(path); while p != "" && !to.contains(p) { to.insert(p.clone(), true); p = above(p) } }
 
 /// Runs the check in `t`, on what is there with the changes.
-fn checked_with(store: str, b: Box, t: Box, done: Vec<Change>, check: str) needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
+fn checked_with(store: str, b: Box, t: Box, done: Vec<Change>, check: str) needs { Jail, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { Refused } {
     // The home folder is that of the sandbox, so that what it has installed is there. Caches are as they are outside.
-    let layers = b.layers.clone()
-    layers.push(b.top.clone())
+    let layers = layers_of(b)
     let l = locked(store, t.name)?
     defer unlock(move l)
     let put = "${box_dir(store, t.name)}/put"
     laid_out(put, done)?
-    let c = cell_with(store, t, "PATH=/usr/bin:/bin; xargs -0 rm -rf -- < /run/put/gone && cp -a /run/put/files/. .", layers)?
+    let c = cell_of(store, t, "PATH=/usr/bin:/bin; xargs -0 rm -rf -- < /run/put/gone && cp -a /run/put/files/. .", layers)?
     c.show.push((put, "/run/put"))
     if Jail.run(c)?.code != .Some(0i32) { fail Refused { why: "the changes could not be put together for the check: ${end_of(c.out).trim()}" } }
     let x = started(store, t, check, layers, false)?
@@ -133,13 +146,13 @@ fn laid_out(put: str, done: Vec<Change>) needs { std.sys.Fs } fails { Refused } 
     try {
         std.sys.Fs.make_dir_all("$put/files")?
         for c in done {
-            if c.kind != .Added { gone.append_copy(std.bytes.of_str("./${c.path}").view_of().to_vec()); gone.push(0u8) }
+            if c.kind != .Added { gone.append_copy(std.bytes.of_str("./${c.path}\0").view_of().to_vec()) }
             let .Some(e) = c.now else { continue }
             let to = "$put/files/${c.path}"
-            if (try c.path.rfind("/")) is .Ok(i) { std.sys.Fs.make_dir_all("$put/files/${c.path[0..i]}")? }
-            match e.kind { DIR => std.sys.Fs.make_dir_all(to)?, LINK => std.sys.Fs.symlink(e.to, to)?, _ => { let _ = std.sys.Fs.copy_file_with(c.file, to, std.sys.CopyOptions {})?; () } }
+            std.sys.Fs.make_dir_all("$put/files/${above(c.path)}")?
+            match e.kind { DIR => std.sys.Fs.make_dir_all(to)?, LINK => std.sys.Fs.symlink(e.to, to)?, _ => if (try std.sys.Fs.link_os(std.path.OsPath.from_str(c.file), std.path.OsPath.from_str(to))) is .Err(_) { let _ = std.sys.Fs.copy_file_with(c.file, to, std.sys.CopyOptions {})? } }
         }
-        std.sys.Fs.write("$put/gone", gone)?
+        std.sys.Fs.write_atomic("$put/gone", gone)?
     } catch { e => fail Refused { why: "`$put` can not be written: $e" } }
 }
 
@@ -158,13 +171,14 @@ fn write_all(store: str, b: Box, done: Vec<Change>) needs { std.sys.Fs, std.sys.
         let .Some(e) = c.now else { continue }
         let to = "${b.folder}/${c.path}"
         try {
-            if (try c.path.rfind("/")) is .Ok(i) { std.sys.Fs.make_dir_all("${b.folder}/${c.path[0..i]}")?; still(store, b, c)? }
+            let top = above(c.path)
+            if top != "" { std.sys.Fs.make_dir_all("${b.folder}/$top")?; still(store, b, c)? }
             match e.kind {
                 DIR => std.sys.Fs.make_dir_all(to)?
                 LINK => if was_not(to, e.to) { let _ = try std.sys.Fs.remove(to); std.sys.Fs.symlink(e.to, to)? }
                 _ => {
                     if c.file == "" || (kind_at(to) == FILE && std.sys.Fs.stat(to)?.mode.to_u32() & 0o777u32 == e.mode && same_file(to, c.file)) { continue }
-                    let aside = "$to.sandbox-${some_name()}"
+                    let aside = "$to.sandbox-${some_name()?}"
                     let _ = std.sys.Fs.copy_file_with(c.file, aside, std.sys.CopyOptions { overwrite: .FailIfExists })?
                     std.sys.Fs.rename(aside, to)?
                 }

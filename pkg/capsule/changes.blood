@@ -28,7 +28,6 @@ fn changes_of(store: str, b: Box) -> Vec<Change> needs { Jail, std.sys.Fs } fail
     let out: Vec<Change> = []
     for e in now {
         seen.insert(e.rel.clone(), true)
-        let parent = match try e.rel.rfind("/") { .Ok(i) => e.rel[0..i].clone(), .Err(_) => "" }
         let old = was.lookup(e.rel)
         let file = touched.lookup(e.rel) ?? ""
         let same = match old {
@@ -36,7 +35,7 @@ fn changes_of(store: str, b: Box) -> Vec<Change> needs { Jail, std.sys.Fs } fail
             .Some(o) => o.kind == e.kind && o.to == e.to && (e.kind != FILE || file == "" || (o.mode == e.mode && same_file("$store/snaps/${b.snap}/tree/${e.rel}", file)))
         }
         if same { continue }
-        full.insert(parent, true)
+        full.insert(above(e.rel), true)
         out.push(Change { path: e.rel.clone(), kind: if old is .None { .Added } else { .Changed }, left: .No, now: .Some(e.clone()), file })
     }
     for e in before { if !seen.contains(e.rel) { out.push(Change { path: e.rel.clone(), kind: .Removed, left: .No }) } }
@@ -52,10 +51,8 @@ fn changes_of(store: str, b: Box) -> Vec<Change> needs { Jail, std.sys.Fs } fail
 }
 /// The files that are in a layer, and where: the newest counts.
 fn touched_in(store: str, b: Box) -> Map<str, str> needs { std.sys.Fs } {
-    let tops: Vec<str> = [part(store, b.top, 1)]
-    for i in 0..b.layers.len() { tops.push(part(store, b.layers[b.layers.len() - 1 - i], 1)) }
     let touched: Map<str, str> = Map.new()
-    for t in tops { for e in scan("$t/up") ?? [] { if e.kind == FILE && !touched.contains(e.rel) { touched.insert(e.rel.clone(), "$t/up/${e.rel}") } } }
+    for l in layers_of(b) { let up = "${part(store, l, 1)}/up"; for e in scan(up) ?? [] { if e.kind == FILE { touched.insert(e.rel.clone(), "$up/${e.rel}") } } }
     touched
 }
 fn in_git(p: str) -> bool { for w in p.lower().split("/") { if w == ".git" { return true } }; false }
@@ -68,10 +65,34 @@ fn leads_out(c: Change) -> bool {
     false
 }
 fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
-    let (x, y) = (std.sys.Fs.stat(a) catch { _ => return false }, std.sys.Fs.stat(b) catch { _ => return false })
-    if x.len != y.len { return false }
-    let (p, q) = (std.sys.Fs.read(a) catch { _ => return false }, std.sys.Fs.read(b) catch { _ => return false })
-    p == q
+    try {
+        if std.sys.Fs.stat(a)?.len != std.sys.Fs.stat(b)?.len { return false }
+        let fd = std.sys.Fs.open(b, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let (at, same, other): (u64, bool, std.bytes.Bytes) = (0, true, std.bytes.Bytes.new())
+        pieces(a, { p =>
+            other.clear()
+            while other.len() < p.len { if (std.sys.Fs.read_at(fd, at + other.len(), p.len - other.len(), mut other) ?? 0) == 0 { break } }
+            at += p.len
+            same = other.view_of() == p
+            same
+        })?
+        same
+    } catch { _ => false }
+}
+/// How much of a file is in memory at once.
+const PIECE: u64 = 1_048_576
+/// Gives the file at `path` to `each` piece by piece, until it answers `false`.
+fn pieces(path: str, each: |[u8]| -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let (at, into): (u64, std.bytes.Bytes) = (0, std.bytes.Bytes.new())
+    loop {
+        into.clear()
+        let n = std.sys.Fs.read_at(fd, at, PIECE, mut into)?
+        if n == 0 || !each(into.view_of()) { return }
+        at += n
+    }
 }
 
 /// All `.gitignore` files as they are in the sandbox.
@@ -101,7 +122,7 @@ fn is_ignored(ig: walk.Ignore, path: str, e: Option<Entry>) -> bool {
 /// The folder as commands see it.
 fn inside(store: str, b: Box) -> Vec<Entry> needs { Jail, std.sys.Fs } fails { Refused } {
     // Not a `find` that a command has put in the home folder, and no list that it has made or that is a link.
-    let c = cell_of(store, b, "PATH=/usr/bin:/bin; rm -rf /run/sandbox/list; find . -mindepth 1 -printf '%y %m %P\\0%l\\0' > /run/sandbox/list")?
+    let c = cell_of(store, b, "PATH=/usr/bin:/bin; rm -rf /run/sandbox/list; find . -mindepth 1 -printf '%y %m %P\\0%l\\0' > /run/sandbox/list", [])?
     c.seconds = 600
     let ended = Jail.run(c)?
     if ended.code != .Some(0i32) { fail Refused { why: "the changes of `${b.name}` can not be read: ${end_of(c.out).trim()}" } }

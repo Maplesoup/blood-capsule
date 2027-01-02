@@ -8,7 +8,7 @@ pub struct Place { lower: Vec<str>, up: str, work: str, at: str }
 /// `pid`: a file that gets the number of the process whose end is that of all. `out`: the file that gets what the command writes; "" is for whoever started this program.
 pub struct Cell { places: Vec<Place>, read: Vec<str>, write: Vec<str>, show: Vec<(str, str)>, tmp: str, run: str, folder: str, command: str, env: Vec<(str, str)>, seconds: u64, memory: u64, processes: u64, out: str, pid: str }
 /// `code` is `.None` if its time was up.
-pub struct Ended { code: Option<i32> }
+@derive(Copy) pub struct Ended { code: Option<i32> }
 
 pub service Jail {
     fn run(c: Cell) -> Ended fails { Refused }
@@ -75,7 +75,7 @@ fn limited(a: Vec<str>, memory: u64, processes: u64) -> (std.sys.Command, Vec<st
     c.args = a.clone()
     if memory == 0 && processes == 0 { return (c, []) }
     let bytes = memory * 1_048_576
-    let name = "sandbox-${some_name()}"
+    let name = "sandbox-${some_name()?}"
     let groups: Vec<str> = []
     let (g, both) = ("/sys/fs/cgroup", (std.sys.Fs.read_text("/sys/fs/cgroup/cgroup.subtree_control") ?? ""))
     let ok = if both.contains("memory") && both.contains("pids") {
@@ -124,4 +124,6 @@ fn told(file: str, what: str) -> bool needs { std.sys.Fs } {
     ok
 }
 /// The last process may take a moment to be gone.
-fn drop_group(groups: Vec<str>) needs { std.sys.Fs, std.sys.Clock } { for g in groups { for _ in 0..200 { if try { std.sys.Fs.remove(g)?; true } catch { _ => false } { break }; std.sys.Clock.sleep(std.time.millis(5)) } } }
+fn drop_group(groups: Vec<str>) needs { std.sys.Fs, std.sys.Clock } {
+    for g in groups { for _ in 0..200 { if (try std.sys.Fs.remove(g)) is .Ok(_) { break }; std.sys.Clock.sleep(std.time.millis(5)) } }
+}

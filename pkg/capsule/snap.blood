@@ -16,11 +16,12 @@ fn scan(root: str) -> Vec<Entry> needs { std.sys.Fs } fails { Refused } {
     let out: Vec<Entry> = []
     let todo: Vec<str> = [""]
     while (try todo.pop()) is .Ok(d) {
-        let dir = if d == "" { root.clone() } else { "$root/$d" }
+        let before = if d == "" { "" } else { "$d/" }
+        let dir = "$root/$d"
         // One that went away meanwhile is no more, and the next look at the folder will show that.
         let names = std.sys.Fs.list(dir) catch { e => { if std.sys.Fs.exists(dir) ?? true { fail Refused { why: "`$dir` can not be read: $e" } }; continue } }
         for e in names {
-            let rel = if d == "" { e.name.clone() } else { "$d/${e.name}" }
+            let rel = "$before${e.name}"
             let s = std.sys.Fs.stat("$root/$rel") catch { _ => continue }
             let mark = Mark { len: s.len, modified: s.modified.ns, changed: s.changed.ns, inode: s.inode }
             let mode = s.mode.to_u32() & 0o777u32
@@ -36,7 +37,7 @@ fn scan(root: str) -> Vec<Entry> needs { std.sys.Fs } fails { Refused } {
     out
 }
 
-fn newest(dir: str) -> u64 needs { std.sys.Fs } { let n: u64 = 0; for e in std.sys.Fs.list(dir) ?? [] { n = std.num.max(n, std.num.parse_u64(e.name.clone()) ?? 0) }; n }
+fn newest(dir: str) -> u64 needs { std.sys.Fs } { let n: u64 = 0; for e in std.sys.Fs.list(dir) ?? [] { n = std.num.max(n, std.num.parse_u64(e.name) ?? 0) }; n }
 /// What is in a copy.
 fn entries(store: str, snap: str) -> Vec<Entry> needs { std.sys.Fs } fails { Refused } {
     let bytes = std.sys.Fs.read("$store/snaps/$snap/list") ?? { fail Refused { why: "the copy `$snap` is not there any more" } }
@@ -57,7 +58,7 @@ fn snapshot_held(store: str, folder: str) -> str needs { std.sys.Fs, std.sys.Ran
     if last > 0 { for e in entries(store, "$key/$last") ?? [] { old.insert(e.rel.clone(), e.clone()) } }
     let now = scan(folder)?
     if last > 0 && now.len() == old.len() && now.all({ e => is_same(old, e) }) { return "$key/$last" }
-    let new = "$dir/.new-${some_name()}"
+    let new = "$dir/.new-${some_name()?}"
     try {
         std.sys.Fs.make_dir_all("$new/tree")?
         // What changed while it was being copied is copied again.
@@ -93,7 +94,7 @@ fn snapshot_held(store: str, folder: str) -> str needs { std.sys.Fs, std.sys.Ran
         }
         let bytes: Vec<u8> = []
         bind.Pack.pack(now, mut bytes.items)
-        std.sys.Fs.write("$new/list", bytes)?
+        std.sys.Fs.write_atomic("$new/list", bytes)?
         std.sys.Fs.rename(new, "$dir/${last + 1}")?
     } catch {
         std.sys.IoError { kind, path, .. } => { let _ = try std.sys.Fs.remove_tree(new); fail Refused { why: "`$folder` can not be copied to `$store`: $path: $kind" } }

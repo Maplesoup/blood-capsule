@@ -82,7 +82,7 @@ pub fn open(folder: str, name: str, rules: Rules) -> Box needs { std.sys.Fs, std
     try { made(store)? } catch { e => fail Refused { why: "`$store` can not be used to keep sandboxes: $e" } }
     let kept = std.sys.Fs.resolve(store) ?? { fail Refused { why: "`$store` can not be read" } }
     let user = user_home()
-    if real == "/" || real == user || kept == real || kept.starts_with("$real/") || real.starts_with("$kept/") { fail Refused { why: "a sandbox is for the folder of a project, and `$real` is too much. If it is right, set CAPSULE_HOME to a folder outside of it" } }
+    if real == "/" || real == user || is_in(kept, real) || is_in(real, kept) { fail Refused { why: "a sandbox is for the folder of a project, and `$real` is too much. If it is right, set CAPSULE_HOME to a folder outside of it" } }
     let r = checked(rules, kept)?
     // Until it is written down that they are needed, `clean` would take the copy and the layer away.
     let l = store_lock(store)?
@@ -93,42 +93,58 @@ pub fn open(folder: str, name: str, rules: Rules) -> Box needs { std.sys.Fs, std
     save(store, b)?
     b
 }
-fn made(store: str) needs { std.sys.Fs } fails { std.sys.IoError } { if !(std.sys.Fs.exists(store)?) { if (try store.rfind("/")) is .Ok(i) { std.sys.Fs.make_dir_all(store[0..i].clone())? }; let _ = try std.sys.Fs.create_dir_mode(store, 0o700u32) }; std.sys.Fs.make_dir_all("$store/boxes")?; std.sys.Fs.make_dir_all("$store/layers")? }
+fn made(store: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(store)?) {
+        std.sys.Fs.make_dir_all(above(store))?
+        let _ = try std.sys.Fs.create_dir_mode(store, 0o700u32)
+    }
+    for d in ["boxes", "layers"] { std.sys.Fs.make_dir_all("$store/$d")? }
+}
 fn user_home() -> str needs { std.sys.Fs } { std.sys.Fs.resolve(setting("HOME") ?? "/root") ?? "/root" }
+/// The folder that `path` is in, or "".
+fn above(path: str) -> str { match try path.rfind("/") { .Ok(i) => path[0..i].clone(), .Err(_) => "" } }
+/// Whether `path` is `top`, or lies somewhere in it.
+fn is_in(path: str, top: str) -> bool { path.starts_with(top) && (path.len() == top.len() || path.byte(top.len()) == 47u8) }
+/// A path as somebody writes it, such as `./out/`, in the way that it is called here.
+pub fn trimmed(p: str) -> str { let x = if p.starts_with("./") { p[2..p.len()].clone() } else { p.clone() }; while x.len() > 1 && x.ends_with("/") { x = x[0..x.len() - 1].clone() }; x }
 /// Rules with full paths, that are there.
 fn checked(rules: Rules, store: str) -> Rules needs { std.sys.Fs } fails { Refused } {
+    for s in rules.sites { let _ = site_of(s)? }
     let r = rules.clone()
-    for (what, list) in [("read", rules.read.clone()), ("cache", rules.cache.clone()), ("write", rules.write.clone())] {
-        let out: Vec<str> = []
-        for p in list {
-            let full = std.sys.Fs.resolve(p) ?? { fail Refused { why: "`$p`, which it may use, is not there" } }
-            if full == "/" || store == full || store.starts_with("$full/") { fail Refused { why: "`$p` is too much to allow" } }
-            if what != "read" && !is_dir(full) { fail Refused { why: "`$p` is no folder" } }
-            out.push(full.clone())
-        }
-        if what == "read" { r.read = out } else if what == "cache" { r.cache = out } else { r.write = out }
-    }
-    for s in r.sites { let _ = site_of(s)? }
+    r.read = full_paths(rules.read, store, false)?
+    r.cache = full_paths(rules.cache, store, true)?
+    r.write = full_paths(rules.write, store, true)?
     r
+}
+fn full_paths(all: Vec<str>, store: str, folders: bool) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let out: Vec<str> = Vec.with_capacity(all.len())
+    for p in all {
+        let full = std.sys.Fs.resolve(p) ?? { fail Refused { why: "`$p`, which it may use, is not there" } }
+        if full == "/" || is_in(store, full) { fail Refused { why: "`$p` is too much to allow" } }
+        if folders && !is_dir(full) { fail Refused { why: "`$p` is no folder" } }
+        out.push(full)
+    }
+    out
 }
 
 /// The sandbox called `name`.
 pub fn find(name: str) -> Box needs { std.sys.Fs } fails { Refused } {
     check_name(name)?
     let store = home()?
-    let bytes = std.sys.Fs.read("${box_dir(store, name)}/box") ?? { fail Refused { why: "there is no sandbox `$name`. These there are: ${listed([b.name.clone() for b in all()?])}" } }
-    try { let r = bind.reader(bytes.view_of())?; bind.Pack.unpack(bytes.view_of(), mut r)? } catch { _ => fail Refused { why: "what is known of sandbox `$name` can not be read: discard it" } }
+    if kept_box(store, name) is .Some(b) { return b.clone() }
+    if std.sys.Fs.exists("${box_dir(store, name)}/box") ?? false { fail Refused { why: "what is known of sandbox `$name` can not be read: take `${box_dir(store, name)}` away" } }
+    fail Refused { why: "there is no sandbox `$name`. These there are: ${listed([b.name.clone() for b in all()?])}" }
 }
 pub fn all() -> Vec<Box> needs { std.sys.Fs } fails { Refused } {
     let store = home()?
     let out: Vec<Box> = []
-    for e in std.sys.Fs.list("$store/boxes") ?? [] {
-        let bytes = std.sys.Fs.read("$store/boxes/${e.name}/box") ?? { continue }
-        let b: Option<Box> = try { let r = bind.reader(bytes.view_of())?; .Some(bind.Pack.unpack(bytes.view_of(), mut r)?) } catch { _ => .None }
-        if b is .Some(x) { out.push(x.clone()) }
-    }
+    for e in std.sys.Fs.list("$store/boxes") ?? [] { if kept_box(store, e.name) is .Some(b) { out.push(b.clone()) } }
     out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
     out
+}
+fn kept_box(store: str, name: str) -> Option<Box> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${box_dir(store, name)}/box") catch { _ => return .None }
+    try { let r = bind.reader(bytes.view_of())?; .Some(bind.Pack.unpack(bytes.view_of(), mut r)?) } catch { _ => .None }
 }
 fn listed(v: Vec<str>) -> str { let out = ""; for x in v { if out != "" { out.push(", ") }; out.push(x) }; if out == "" { "none" } else { out } }
 
@@ -140,10 +156,10 @@ pub fn allow(b: Box, more: Rules) -> Box needs { std.sys.Fs } fails { Refused } 
     defer unlock(move l)
     let n = find(b.name)?
     // A cache has a place in each layer, by its number, so they only ever become more.
-    for p in m.read { if !n.rules.read.contains(p) { n.rules.read.push(p.clone()) } }
-    for p in m.cache { if !n.rules.cache.contains(p) { n.rules.cache.push(p.clone()) } }
-    for p in m.write { if !n.rules.write.contains(p) { n.rules.write.push(p.clone()) } }
-    for p in m.sites { if !n.rules.sites.contains(p) { n.rules.sites.push(p.clone()) } }
+    add(mut n.rules.read, m.read)
+    add(mut n.rules.cache, m.cache)
+    add(mut n.rules.write, m.write)
+    add(mut n.rules.sites, m.sites)
     for (k, v) in m.env { n.rules.env.retain { e => e.0 != k }; n.rules.env.push((k.clone(), v.clone())) }
     let usual = Rules {}
     if m.seconds != usual.seconds { n.rules.seconds = m.seconds }
@@ -153,6 +169,8 @@ pub fn allow(b: Box, more: Rules) -> Box needs { std.sys.Fs } fails { Refused } 
     save(store, n)?
     n
 }
+
+fn add(mut to: Vec<str>, more: Vec<str>) { for x in more { if !to.contains(x) { to.push(x.clone()) } } }
 
 /// Another sandbox that begins with all that has been done in `b`. From then on neither sees what the other does.
 pub fn fork(b: Box, name: str) -> Box needs { std.sys.Fs, std.sys.Random } fails { Refused } {
@@ -180,32 +198,47 @@ fn unused(layer: str) -> bool needs { std.sys.Fs } { for m in std.sys.Fs.list(la
 
 /// Throws it away with all that was done in it.
 pub fn discard(b: Box) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
-    let store = home()?
     check_name(b.name)?
-    { let l = locked(store, b.name)?; let _ = try std.sys.Fs.remove("${box_dir(store, b.name)}/box"); unlock(move l) }
-    remove_all(box_dir(store, b.name))
+    let store = home()?
+    let l = locked(store, b.name)?
+    let _ = try std.sys.Fs.remove("${box_dir(store, b.name)}/box")
+    unlock(move l)
+    // Without that it is one of those that nobody needs.
     clean()?
 }
 /// Takes away what no sandbox needs: layers, copies of folders but for the last of each, and what was left by a program that ended too early.
 pub fn clean() needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
     let store = home()?
+    // Others can open sandboxes again while it is taken away, which may take long. What is in the list is never used again, as all get names of their own.
+    for p in not_needed(store)? { remove_all(p) }
+}
+fn not_needed(store: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     let l = store_lock(store)?
     defer unlock(move l)
-    let boxes = all()?
     let (layers, snaps): (Vec<str>, Vec<str>) = ([], [])
-    for b in boxes { layers.push(b.top.clone()); layers.append_cloned(b.layers.clone()); snaps.push(b.snap.clone()) }
-    for e in std.sys.Fs.list("$store/boxes") ?? [] { if !(std.sys.Fs.exists("$store/boxes/${e.name}/box") ?? true) && !in_use("$store/boxes/${e.name}") { remove_all("$store/boxes/${e.name}") } }
-    for e in std.sys.Fs.list("$store/layers") ?? [] { if !layers.contains(e.name) { remove_all("$store/layers/${e.name}") } }
-    let m = memory(store)
-    if m != "" { for e in std.sys.Fs.list(m) ?? [] { if !layers.contains(e.name) { remove_all("$m/${e.name}") } } }
-    // What was fetched for something that never came about.
-    for e in std.sys.Fs.list("$store/blobs") ?? [] { if (try std.sys.Fs.stat("$store/blobs/${e.name}")) is .Ok(s) { if s.modified.ns + 3_600_000_000_000 < std.sys.Clock.wall().ns { let _ = try std.sys.Fs.remove("$store/blobs/${e.name}") } } }
-    for f in std.sys.Fs.list("$store/snaps") ?? [] {
-        let last = newest("$store/snaps/${f.name}")
-        for e in std.sys.Fs.list("$store/snaps/${f.name}") ?? [] { if e.name != "$last" && !snaps.contains("${f.name}/${e.name}") { remove_all("$store/snaps/${f.name}/${e.name}") } }
+    for b in all()? { layers.append_cloned(layers_of(b)); snaps.push(b.snap.clone()) }
+    let gone: Vec<str> = []
+    let now = std.sys.Clock.wall().ns
+    // Somebody may soon use the name of a sandbox again, so its folder gets another one now.
+    for e in std.sys.Fs.list("$store/boxes") ?? [] {
+        let d = "$store/boxes/${e.name}"
+        if e.name.starts_with(".") { gone.push(d); continue }
+        if std.sys.Fs.exists("$d/box") ?? true || in_use(d) { continue }
+        let away = "$store/boxes/.$now-${e.name}"
+        if try { std.sys.Fs.rename(d, away)?; true } catch { _ => false } { gone.push(away) }
     }
+    for d in ["$store/layers", memory(store)] { if d != "" { for e in std.sys.Fs.list(d) ?? [] { if !layers.contains(e.name) { gone.push("$d/${e.name}") } } } }
+    for f in std.sys.Fs.list("$store/snaps") ?? [] {
+        let last = "${newest("$store/snaps/${f.name}")}"
+        for e in std.sys.Fs.list("$store/snaps/${f.name}") ?? [] { if e.name != last && !snaps.contains("${f.name}/${e.name}") { gone.push("$store/snaps/${f.name}/${e.name}") } }
+    }
+    // What was fetched for something that never came about.
+    for e in std.sys.Fs.list("$store/blobs") ?? [] { if (try std.sys.Fs.stat("$store/blobs/${e.name}")) is .Ok(s) { if s.modified.ns < now - 3_600_000_000_000 { gone.push("$store/blobs/${e.name}") } } }
+    gone
 }
 
+/// The layers of a sandbox, the oldest first and the one that changes last.
+fn layers_of(b: Box) -> Vec<str> { let all = b.layers.clone(); all.push(b.top.clone()); all }
 /// The part of a layer that belongs to one place: 0 is the home folder, 1 the project, and from 2 on there are the caches.
 fn part(store: str, layer: str, i: u64) -> str needs { std.sys.Fs } { "${layer_dir(store, layer)}/$i" }
 /// Those in memory begin with `m`.
@@ -213,22 +246,23 @@ fn layer_dir(store: str, layer: str) -> str needs { std.sys.Fs } { if layer.star
 /// The folder in memory that is this store's, or "". Its name is known to nobody else, and it was not there before: others may write to `/dev/shm`, too.
 fn memory(store: str) -> str needs { std.sys.Fs } { let m = std.sys.Fs.read_text("$store/memory") ?? ""; if m != "" && is_dir(m) { m } else { "" } }
 fn new_layer(store: str, in_memory: bool) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } {
-    let n = "${if in_memory { "m" } else { "" }}${some_name()}"
+    let n = "${if in_memory { "m" } else { "" }}${some_name()?}"
     if in_memory && memory(store) == "" {
-        let m = "/dev/shm/sandbox-${some_name()}"
-        try { std.sys.Fs.create_dir_mode(m, 0o700u32)?; std.sys.Fs.write("$store/memory", std.bytes.of_str(m).view_of().to_vec())? } catch { e => fail Refused { why: "nothing can be kept in memory here: $e" } }
+        let m = "/dev/shm/sandbox-${some_name()?}"
+        try { std.sys.Fs.create_dir_mode(m, 0o700u32)?; std.sys.Fs.write_atomic("$store/memory", std.bytes.of_str(m).view_of().to_vec())? } catch { e => fail Refused { why: "nothing can be kept in memory here: $e" } }
     }
     try { std.sys.Fs.make_dir_all(layer_dir(store, n))? } catch { e => fail Refused { why: "`$store` can not be written: $e" } }
     n
 }
-fn some_name() -> str needs { std.sys.Random } { let n = ""; for b in std.sys.Random.bytes(10) ?? [] { n.push("${(b & 0x0Fu8).to_u64() % 10}${(b >> 4).to_u64() % 10}") }; n }
+/// A name that nothing else has.
+fn some_name() -> str needs { std.sys.Random } fails { Refused } { std.enc.hex_str((std.sys.Random.bytes(10) catch { e => fail Refused { why: "this machine gives no random numbers: $e" } }).view_of()) }
 
-/// Written aside and put in place, so that it is there whole or not at all.
+/// It is there whole or not at all.
 fn save(store: str, b: Box) needs { std.sys.Fs } fails { Refused } {
     let d = box_dir(store, b.name)
     let bytes: Vec<u8> = []
     bind.Pack.pack(b, mut bytes.items)
-    try { std.sys.Fs.make_dir_all(d)?; std.sys.Fs.write("$d/box.new", bytes)?; std.sys.Fs.rename("$d/box.new", "$d/box")? } catch { e => fail Refused { why: "`$d` can not be written: $e" } }
+    try { std.sys.Fs.make_dir_all(d)?; std.sys.Fs.write_atomic("$d/box", bytes)? } catch { e => fail Refused { why: "`$d` can not be written: $e" } }
 }
 
 /// Only one thing at a time is done with a sandbox: two commands in the same layer would spoil it. The lock ends with whoever has it.
